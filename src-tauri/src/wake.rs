@@ -121,6 +121,8 @@ pub struct AcousticWakeSpotter {
     fired: bool,
     quiet: usize,
     note: Option<String>,
+    /// Последний кандидат отклонён только за то, что перед словом не было паузы.
+    hint: bool,
     verifier: Option<StreamingTcn>,
     verify_threshold: f32,
     /// Последние `VERIFY_CONTEXT` сэмплов — для второй ступени (только если она есть).
@@ -230,6 +232,7 @@ impl AcousticWakeSpotter {
             fired: false,
             quiet: 0,
             note: None,
+            hint: false,
             verifier: None,
             verify_threshold: VERIFY_THRESHOLD,
             history: VecDeque::new(),
@@ -331,9 +334,11 @@ impl AcousticWakeSpotter {
     fn judge(&mut self) -> bool {
         let (word, floor) = self.loudness();
         let snr = word - floor;
+        self.hint = false;
         let verdict = if snr < MIN_SNR_DB {
             Some(format!("rejected: only {snr:+.0} dB over the background"))
         } else if self.pause_gate && !self.paused_before(word, floor) {
+            self.hint = true;
             Some("rejected: no pause before the word".to_string())
         } else {
             None
@@ -376,6 +381,10 @@ impl WakeSpotter for AcousticWakeSpotter {
 
     fn take_note(&mut self) -> Option<String> {
         self.note.take()
+    }
+
+    fn take_hint(&mut self) -> bool {
+        std::mem::take(&mut self.hint)
     }
 }
 

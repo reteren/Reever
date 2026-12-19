@@ -8,7 +8,7 @@ use crate::dictation::{
     choose_language, language_switch, leading_language_switch, text_before_tail, trailing_stop_words, trim_words,
 };
 use crate::grammar::{Grammar, IntentKind};
-use crate::segmenter::{SegmentEvent, Segmenter, SegmenterConfig};
+use crate::segmenter::{SegmentEvent, Segmenter, SegmenterConfig, KEEP_SILENCE_MS};
 use crate::speech::{
     samples, Lang, LanguageId, Timed, TimedWord, Transcriber, VoiceDetector, WakeSpotter,
     SAMPLE_RATE,
@@ -126,14 +126,21 @@ pub enum DictationEndReason {
 const COMMAND_LIMITS: (u32, u32, u32) = (300, 0, 15_000);
 const DICTATION_LIMITS: (u32, u32, u32) = (500, 12_000, 24_000);
 /// Как часто пересчитывать текст «ривер напиши …» в начале фразы.
-const LIVE_PARTIAL_MS: u32 = 400;
+const LIVE_PARTIAL_MS: u32 = 300;
+/// Сколько после «ривер» ждать «напиши» с такой частотой. Дальше фраза — обычная команда или
+/// разговор: она длиннее, пересчёт дороже, и проверка идёт раз в `LIVE_PARTIAL_LATE_MS`, а
+/// по неподтверждённому кандидату детектора — не идёт совсем.
+const OPEN_WINDOW_MS: u32 = 3_000;
+const LIVE_PARTIAL_LATE_MS: u32 = 1_200;
+/// Слово «ривер» с запасом: детектор отвечает, когда оно уже прозвучало.
+const SPOT_LOOKBACK_MS: u32 = 1_500;
 /// Живая диктовка пересчитывает кусок не чаще этого и не реже `LIVE_PARTIAL_MAX_MS`;
 /// между ними — вдвое дольше, чем занял прошлый пересчёт. Распознавание всего куска
 /// дорожает с его длиной: при постоянном интервале воркер на длинном куске не успевал за
 /// звуком, очередь росла, и текст приходил пачками. Так воркер занят не больше половины
 /// времени, а короткий кусок пересчитывается часто — слова попадают в поле быстрее.
 const LIVE_PARTIAL_MIN_MS: u32 = 250;
-const LIVE_PARTIAL_MAX_MS: u32 = 1_500;
+const LIVE_PARTIAL_MAX_MS: u32 = 2_500;
 /// Тишина после речи, на которой кусок пересчитывается сразу и последний раз до новой
 /// речи: последнее слово договорено, его можно печатать, не дожидаясь конца куска
 /// (`dictation_pause_ms`) и его окончательного распознавания двумя моделями.
@@ -236,6 +243,11 @@ fn pause_before(audio: &[i16], at: usize) -> usize {
         best = best.max(run);
     }
     best * FRAME * 1000 / SAMPLE_RATE as usize
+}
+
+/// Где (с) начинается слово `skip`: с запасом, но не раньше конца предыдущего.
+fn text_start(timed: &Timed, skip: usize) -> f32 {
+    (timed.words[skip].start - 0.15).max(timed.words[skip - 1].end)
 }
 
 /// Начало «ривер» посреди фразы (сэмпл, с небольшим запасом), если перед ним пауза —
@@ -391,6 +403,10 @@ pub struct Engine<T: Transcriber, V: VoiceDetector> {
     lang_mode: LangMode,
     /// Язык диктовки, выбранный голосом («по-английски»); `None` — автоматически.
     dictation_lang: Option<Lang>,
+    /// Кусок диктовки кончился одиноким «ривер»: слово придержано до следующего куска. Там
+    /// окажется «стоп», «отправь» или повторённое «напиши» — тогда это была команда, а не
+    /// текст; иначе слово печатается вместе со следующим куском.
+    held_wake: Option<String>,
     spotter: Option<Box<dyn WakeSpotter + Send>>,
     /// Lazy-режим требует подтверждения найденного wake основной ASR-моделью.
     strict_spotted_wake: bool,
@@ -402,6 +418,10 @@ pub struct Engine<T: Transcriber, V: VoiceDetector> {
     /// Кандидат детектора ждёт подтверждения VAD, что это речь, а не шум: сэмплов с
     /// срабатывания, «в начале фразы», описание для журнала.
     spot_pending: Option<(usize, bool, Option<String>)>,
+    /// Сэмплов с кандидата, которого детектор отверг только из-за звука перед словом (вдох,
+    /// конец чужой речи). Сам по себе он ничего не запускает — это повод сразу спросить
+    /// основную модель, а не ждать конца фразы (`try_open_dictation`).
+    spot_hint: Option<usize>,
     /// Речь ли по VAD в последних кусках простоя: (сэмплов, речь); всего не больше
     /// `SPOT_VAD_WINDOW_MS`.
     vad_history: std::collections::VecDeque<(usize, bool)>,
@@ -420,6 +440,10 @@ pub struct Engine<T: Transcriber, V: VoiceDetector> {
     idle_speech_age: Option<usize>,
     /// Сэмплов с последней проверки «ривер напиши …» посреди фразы простоя.
     idle_partial_elapsed: usize,
+    /// На этой паузе фразы такая проверка уже была: пока молчат, текст не изменится.
+    open_checked: bool,
+    /// За «ривер» уже слышна другая команда («открой …») — проверять почти незачем.
+    open_ruled_out: bool,
     /// Интервал пересчёта живой диктовки по цене прошлого пересчёта (мс).
     live_partial_ms: u32,
     /// Отставание обработки от звука и его последнее значение (мс).
@@ -499,16 +523,20 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             lid: None,
             lang_mode: LangMode::Auto,
             dictation_lang: None,
+            held_wake: None,
             spotter: None,
             strict_spotted_wake: false,
             spot_age: None,
             spot_at_start: false,
             spot_pending: None,
+            spot_hint: None,
             vad_history: std::collections::VecDeque::new(),
             english_primary: false,
             trace: std::env::var_os("REEVER_TRACE").is_some(),
             idle_speech_age: None,
             idle_partial_elapsed: 0,
+            open_checked: false,
+            open_ruled_out: false,
             live_partial_ms: LIVE_PARTIAL_MIN_MS,
             lag: Lag::default(),
             behind_ms: 0.0,
@@ -658,6 +686,14 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                     .map_or(true, |age| age <= samples(SPOT_WINDOW_MS));
                 let fired = spotter.feed(pcm);
                 let note = spotter.take_note();
+                if spotter.take_hint() && !fired && !self.strict_spotted_wake {
+                    self.spot_hint = Some(0);
+                    // Первая проверка — сразу: «ривер» уже сказано.
+                    self.idle_partial_elapsed = samples(LIVE_PARTIAL_MS);
+                    self.open_ruled_out = false;
+                } else if let Some(age) = self.spot_hint.as_mut() {
+                    *age = age.saturating_add(pcm.len());
+                }
                 if fired && (at_phrase_start || self.strict_spotted_wake) {
                     // Решение — когда VAD скажет, речь ли это (ниже, в цикле по кадрам).
                     self.spot_pending = Some((0, at_phrase_start, note));
@@ -742,17 +778,25 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 self.advance_wait(count, &mut out);
             }
 
-            // Детектор слышал «ривер» в начале фразы: проверяем, не «напиши» ли это, чтобы
-            // печатать по ходу речи с первой фразы, а не после паузы.
+            // Детектор слышал «ривер»: проверяем, не «напиши» ли за ним, чтобы диктовка
+            // началась сразу, а не после паузы в конце фразы.
             if self.mode_epoch == epoch
                 && matches!(self.mode, Mode::Idle)
-                && self.cfg.dictation_live
                 && self.idle_speech_age.is_some()
-                && self.spot_age.is_some()
             {
                 self.idle_partial_elapsed = self.idle_partial_elapsed.saturating_add(count);
-                if self.idle_partial_elapsed >= samples(LIVE_PARTIAL_MS) {
+                let paused = self.segmenter.trailing_silence() >= samples(CONTROL_END_MS);
+                self.open_checked &= paused;
+                let due = self.open_check_interval().is_some_and(|interval| {
+                    if paused {
+                        !self.open_checked
+                    } else {
+                        self.idle_partial_elapsed >= interval
+                    }
+                });
+                if due && self.behind_ms <= LIVE_STALE_MS {
                     self.idle_partial_elapsed = 0;
+                    self.open_checked = paused;
                     self.try_open_dictation(true, &mut out);
                 }
             }
@@ -768,6 +812,22 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
 
         out
+    }
+
+    /// Через сколько сэмплов снова проверить, не «ривер напиши» ли это; `None` — незачем.
+    fn open_check_interval(&self) -> Option<usize> {
+        // Ленивый режим: модель могла ещё не загрузиться, лишних вызовов ей не даём.
+        if self.strict_spotted_wake && !self.cfg.dictation_live {
+            return None;
+        }
+        let window = samples(OPEN_WINDOW_MS);
+        match (self.spot_age, self.spot_hint) {
+            (Some(age), _) | (None, Some(age)) if age <= window && !self.open_ruled_out => {
+                Some(samples(LIVE_PARTIAL_MS))
+            }
+            (Some(_), _) => Some(samples(LIVE_PARTIAL_LATE_MS)),
+            _ => None,
+        }
     }
 
     /// Кандидат детектора принимается, если VAD слышал речь хотя бы `SPOT_VAD_MIN_MS` из
@@ -809,6 +869,9 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             ));
             self.spot_age = Some(age);
             self.spot_at_start = at_start;
+            // «Ривер» только что договорено, «напиши» — ещё нет.
+            self.idle_partial_elapsed = 0;
+            self.open_ruled_out = false;
             out.push(EngineEvent::WakeSpotted);
         } else {
             out.push(EngineEvent::Log(
@@ -889,6 +952,8 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
         self.spot_age = None;
         self.spot_pending = None;
+        self.spot_hint = None;
+        self.held_wake = None;
         self.wake_clip = None;
         self.idle_speech_age = None;
         self.segmenter.reset();
@@ -903,6 +968,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
 
     fn begin_listening(&mut self, kind: ListenKind, prefix: String) {
         self.prepare_segmenter(self.cfg.command_pause_ms);
+        self.live_partial_ms = LIVE_PARTIAL_MIN_MS;
         self.mode = Mode::Listening(ListenState {
             kind,
             prefix,
@@ -962,13 +1028,17 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
     /// а в ожидании команды — чтобы «напиши …» начинало печатать по ходу речи.
     fn partial_interval(&self) -> usize {
         if self.cfg.dictation_live
-            && self.cfg.partial_interval_ms == 0
             && matches!(&self.mode, Mode::Listening(state) if state.kind == ListenKind::Command)
         {
-            return samples(LIVE_PARTIAL_MS);
+            return samples(match self.cfg.partial_interval_ms {
+                0 => LIVE_PARTIAL_MS,
+                interval => interval.min(LIVE_PARTIAL_MS),
+            });
         }
         if matches!(self.mode, Mode::Dictating(_)) && self.cfg.dictation_live {
             samples(self.live_partial_ms)
+        } else if self.cfg.partial_interval_ms > 0 && self.live_partial_ms > LIVE_PARTIAL_MIN_MS {
+            samples(self.cfg.partial_interval_ms.max(self.live_partial_ms))
         } else {
             samples(self.cfg.partial_interval_ms)
         }
@@ -1026,6 +1096,10 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 }
             },
             Mode::Dictating(state) if !state.speech_started => {
+                // Продолжения нет — «ривер» было последним словом текста.
+                if let Some(wake) = self.held_wake.take() {
+                    out.push(EngineEvent::Dictation(wake));
+                }
                 out.push(EngineEvent::DictationEnd(DictationEndReason::Silence))
             }
             _ => return,
@@ -1041,12 +1115,17 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
 
         // Живая диктовка: пауза после речи — кусок пересчитывается сразу, один раз до новой речи.
         let live = matches!(self.mode, Mode::Dictating(_)) && self.cfg.dictation_live;
-        if live && self.behind_ms > LIVE_STALE_MS {
-            // Пересчёт — на первом кадре после того, как воркер догонит звук (не раньше
-            // кадра: иначе `partial_samples_until_next` дробил бы звук по сэмплу).
+        // Отстал — не пересчитываем и без живой печати: иначе на длинном куске каждый
+        // пересчёт дольше интервала, и отставание росло до минуты.
+        if self.behind_ms > LIVE_STALE_MS {
+            // Догоняемый звук идёт в счёт интервала, но сам пересчёт — не раньше, чем воркер
+            // догонит (и не раньше кадра: иначе `partial_samples_until_next` дробил бы звук по
+            // сэмплу). Раньше пересчёт ставился сразу на первый кадр после отставания — и
+            // куски длиннее ~5 с, где он сам и есть причина отставания, занимали модель без
+            // перерыва вместо половины времени.
             let ready = interval.saturating_sub(self.vad.frame_len().max(1));
             if let Some((_, partial_elapsed)) = self.partial_progress() {
-                *partial_elapsed = (*partial_elapsed).max(ready);
+                *partial_elapsed = partial_elapsed.saturating_add(count).min(ready.max(1));
             }
             return;
         }
@@ -1077,7 +1156,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             _ => false,
         };
 
-        if !should_transcribe || self.segmenter.current_audio().is_empty() {
+        if !should_transcribe || self.segmenter.phrase_audio().is_empty() {
             return;
         }
 
@@ -1094,21 +1173,41 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         if live {
             let started = std::time::Instant::now();
             let result = {
-                let audio = self.segmenter.current_audio();
+                let audio = self.segmenter.phrase_audio();
                 self.asr.transcribe_verbatim(audio)
             };
             // «…ривер стоп» / «ривер отмена» на первой же паузе — кусок заканчивается сразу,
             // а не после полной паузы диктовки.
-            if settled && result.as_ref().is_ok_and(|raw| self.is_dictation_control(raw)) {
+            let held = self.held_wake.clone();
+            if settled
+                && result.as_ref().is_ok_and(|raw| {
+                    self.is_dictation_control(raw)
+                        || held.as_ref().is_some_and(|wake| self.completes_held_wake(wake, raw))
+                })
+            {
                 self.finish_phrase_now(None, out);
                 return;
             }
             let opening = matches!(&self.mode, Mode::Dictating(state) if state.opening);
+            if opening && result.is_ok() {
+                self.cut_opening();
+            }
             let result = result.map(|raw| {
                 if opening {
                     match self.opening_skip(&raw) {
                         Some(skip) => self.before_wake_word(&trim_words(&raw, skip, 0)),
                         None => String::new(),
+                    }
+                } else if let Some(wake) = held.as_deref() {
+                    // Одно слово после «ривер» — ещё неизвестно, команда ли это.
+                    if raw.split_whitespace().count() < 2 {
+                        String::new()
+                    } else {
+                        let text = self.after_held_wake(wake, &raw);
+                        match text.strip_prefix(wake) {
+                            Some(rest) => format!("{wake}{}", self.before_wake_word(rest)),
+                            None => self.before_wake_word(&text),
+                        }
                     }
                 } else {
                     self.before_wake_word(&raw)
@@ -1130,20 +1229,24 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                     self.return_to_idle(true, out);
                 }
             }
-            let spent = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-            self.live_partial_ms = spent
-                .saturating_mul(2)
-                .clamp(LIVE_PARTIAL_MIN_MS, LIVE_PARTIAL_MAX_MS);
+            self.pace_partials(started);
             return;
         }
 
+        let started = std::time::Instant::now();
         let result = {
-            let audio = self.segmenter.current_audio();
+            let audio = self.segmenter.phrase_audio();
             self.asr.transcribe(audio)
         };
+        self.pace_partials(started);
         match result {
             Ok(text) => {
-                let text = self.strip_repeated_wake(&text);
+                let text = match &self.mode {
+                    Mode::Dictating(state) if state.opening => self
+                        .opening_skip(&text)
+                        .map_or(String::new(), |skip| trim_words(&text, skip, 0)),
+                    _ => self.strip_repeated_wake(&text),
+                };
                 let prefix = match &self.mode {
                     Mode::Listening(state) => state.prefix.as_str(),
                     _ => "",
@@ -1163,6 +1266,14 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
     }
 
+    /// Следующий пересчёт — не раньше, чем через два таких же по цене.
+    fn pace_partials(&mut self, started: std::time::Instant) {
+        let spent = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        self.live_partial_ms = spent
+            .saturating_mul(2)
+            .clamp(LIVE_PARTIAL_MIN_MS, LIVE_PARTIAL_MAX_MS);
+    }
+
     fn handle_segment_event(&mut self, event: SegmentEvent, out: &mut Vec<EngineEvent>) {
         match event {
             SegmentEvent::SpeechStart => {
@@ -1170,6 +1281,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                     // SpeechStart приходит после min_speech_ms — речь уже идёт столько.
                     self.idle_speech_age = Some(samples(SegmenterConfig::default().min_speech_ms));
                     self.idle_partial_elapsed = 0;
+                    self.open_ruled_out = false;
                 }
                 if let Some((speech_started, partial_elapsed)) = self.partial_progress() {
                     *speech_started = true;
@@ -1182,10 +1294,8 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 match mode {
                     Mode::Idle => {
                         self.idle_speech_age = None;
-                        let result = match self.fast_timed.take() {
-                            Some(timed) => Ok(timed),
-                            None => self.asr.transcribe_timed(&audio),
-                        };
+                        let result = self.finished_phrase(&audio);
+                        self.spot_hint = None;
                         self.prepare_segmenter(self.cfg.wake_pause_ms);
                         if self.cfg.wake_enabled {
                             self.handle_idle_transcript(result, &audio, out);
@@ -1196,10 +1306,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                         out.push(EngineEvent::State("busy"));
                         let result = match state.kind {
                             ListenKind::Command | ListenKind::Choice => {
-                                match self.fast_timed.take() {
-                                    Some(timed) => Ok(timed),
-                                    None => self.asr.transcribe_timed(&audio),
-                                }
+                                self.finished_phrase(&audio)
                                 .map(|timed| self.second_language_only(&audio, timed))
                                 .map(|timed| self.drop_english_wake(timed, state.kind))
                             }
@@ -1347,6 +1454,20 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
     }
 
+    /// Текст законченной фразы. Если её уже распознали на паузе (`try_control_end`) и речи
+    /// после этого не было, второй раз модель не нужна: в простое это половина её работы, а
+    /// команда выполняется на одно распознавание раньше.
+    fn finished_phrase(&mut self, audio: &[i16]) -> anyhow::Result<Timed> {
+        let checked = self.control_timed.take();
+        if let Some(timed) = self.fast_timed.take() {
+            return Ok(timed);
+        }
+        match checked {
+            Some((speech, timed)) if speech + samples(KEEP_SILENCE_MS) == audio.len() => Ok(timed),
+            _ => self.asr.transcribe_timed(audio),
+        }
+    }
+
     /// Короткая пауза после законченной команды с известной целью — выполняем сразу,
     /// не дожидаясь полной паузы конца фразы. Проверка одна на паузу: если команда
     /// не узнана, фраза заканчивается как обычно.
@@ -1375,12 +1496,12 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         let speech_len = audio_len.saturating_sub(silence);
         let cached = self
             .control_timed
-            .take()
+            .as_ref()
             .filter(|(len, _)| *len == speech_len)
-            .map(|(_, timed)| timed);
+            .map(|(_, timed)| timed.clone());
         let timed = match cached {
             Some(timed) => timed,
-            None => match self.asr.transcribe_timed(self.segmenter.current_audio()) {
+            None => match self.asr.transcribe_timed(self.segmenter.phrase_audio()) {
                 Ok(timed) => timed,
                 Err(_) => return,
             },
@@ -1451,16 +1572,19 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         self.control_checked = true;
 
         if matches!(self.mode, Mode::Dictating(_)) {
-            let Ok(raw) = self.asr.transcribe_verbatim(self.segmenter.current_audio()) else {
+            let Ok(raw) = self.asr.transcribe_verbatim(self.segmenter.phrase_audio()) else {
                 return;
             };
-            if self.is_dictation_control(&raw) {
+            let held = self.held_wake.as_deref();
+            if self.is_dictation_control(&raw)
+                || held.is_some_and(|wake| self.completes_held_wake(wake, &raw))
+            {
                 self.finish_phrase_now(None, out);
             }
             return;
         }
 
-        let Ok(timed) = self.asr.transcribe_timed(self.segmenter.current_audio()) else {
+        let Ok(timed) = self.asr.transcribe_timed(self.segmenter.phrase_audio()) else {
             return;
         };
         // Ключ — длина речи без тишины в конце: тишина растёт, пока ждём, а текст тот же.
@@ -1488,6 +1612,12 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             _ => self.strip_repeated_wake(&timed.text),
         };
         if !self.is_control_command(&control) {
+            // «Ривер напиши» договорено — начинаем, не дожидаясь конца фразы.
+            let idle = matches!(self.mode, Mode::Idle);
+            let prefixed = matches!(&self.mode, Mode::Listening(state) if !state.prefix.trim().is_empty());
+            if !prefixed && self.dictation_payload(&control).is_some() {
+                self.try_open_dictation(idle, out);
+            }
             return;
         }
         out.append(&mut notes);
@@ -1687,11 +1817,11 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 self.known_targets.keys().cloned().collect();
             let is_command = |text: &str| {
                 let normalized = normalize(text);
-                (normalized.split_whitespace().count() >= 2
-                    && grammar
-                        .as_ref()
-                        .is_some_and(|g| g.match_trigger(text).is_some()))
-                    || targets.contains(&normalized)
+                // «Напиши» — законченная команда и без цели: текст продиктуют следом.
+                grammar.as_ref().and_then(|g| g.match_trigger(text)).is_some_and(|found| {
+                    found.intent.kind == IntentKind::Dictate
+                        || normalized.split_whitespace().count() >= 2
+                }) || targets.contains(&normalized)
             };
             if let Some(start) = mid_phrase_wake(&timed, audio, &self.cfg.wake_words, &is_command) {
                 out.push(EngineEvent::Log(
@@ -1751,13 +1881,8 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
     ) -> bool {
         let heard = timed.text.as_str();
         let body = self.strip_repeated_wake(heard);
-        let payload = match self
-            .grammar
-            .as_ref()
-            .and_then(|grammar| grammar.match_trigger(&body))
-        {
-            Some(matched) if matched.intent.kind == IntentKind::Dictate => matched.payload,
-            _ => return false,
+        let Some(payload) = self.dictation_payload(&body) else {
+            return false;
         };
 
         out.push(EngineEvent::DictationStart);
@@ -1776,6 +1901,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
     ) {
         let heard = timed.text.as_str();
         self.dictation_lang = None;
+        self.held_wake = None;
         let heard_words = heard.split_whitespace().count();
         let mut skip = heard_words.saturating_sub(payload.split_whitespace().count());
         if let Some((lang, words)) = leading_language_switch(payload) {
@@ -1790,6 +1916,14 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             self.return_to_idle(true, out);
             return;
         }
+        // «Ривер напиши — ривер…»: команду начали повторять, и фраза оборвалась на «ривер».
+        // Решаем по тексту всей фразы: одно «ривер», вырезанное из неё, модель слышит как
+        // «Привет» или «River», и оно уходило в текст.
+        if control.is_none() && self.is_wake_word(payload) {
+            self.held_wake = Some(normalize(payload));
+            self.begin_dictation();
+            return;
+        }
         // Даже при пустой цели звук после «напиши» может быть: английскую фразу русская
         // модель часто не слышит вовсе («ривер напиши hello…» → «ривер напиши»).
         if skip < heard_words || !timed.words.is_empty() {
@@ -1799,7 +1933,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                     .text_before_send(&first)
                     .unwrap_or_else(|| trim_words(&first, 0, drop)),
                 Some((_, drop)) => trim_words(&first, 0, drop),
-                None => first,
+                None => self.hold_trailing_wake(first),
             };
             if !first.trim().is_empty() {
                 out.push(EngineEvent::Dictation(first));
@@ -1817,12 +1951,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
     /// отрезать. `None` — фраза не начинает диктовку.
     fn opening_skip(&self, raw: &str) -> Option<usize> {
         let norm = normalize(raw);
-        let body = self.strip_repeated_wake(&norm);
-        let matched = self.grammar.as_ref()?.match_trigger(&body)?;
-        if matched.intent.kind != IntentKind::Dictate {
-            return None;
-        }
-        let payload = matched.payload;
+        let payload = self.dictation_payload(&self.strip_repeated_wake(&norm))?;
         let mut skip = norm
             .split_whitespace()
             .count()
@@ -1833,16 +1962,100 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         Some(skip)
     }
 
-    /// Посреди фразы слышно «ривер напиши …» и уже хотя бы слово цели — диктовка начинается
-    /// сразу, чтобы текст печатался по ходу речи, а не одним блоком после паузы. `idle` —
-    /// фраза простоя (тогда она обязана начинаться с wake-слова). Конец фразы разберёт
-    /// `opening_segment` так же, как обычный старт диктовки.
+    /// Команда начинает диктовку («напиши …»): её цель. Команда, повторённая ещё раз («ривер
+    /// напиши — ривер напиши смотри», первый раз показался неуслышанным), — не текст.
+    fn dictation_payload(&self, body: &str) -> Option<String> {
+        let grammar = self.grammar.as_ref()?;
+        let payload = |body: &str| {
+            grammar
+                .match_trigger(body)
+                .filter(|matched| matched.intent.kind == IntentKind::Dictate)
+                .map(|matched| matched.payload)
+        };
+        let mut found = payload(body)?;
+        while let Some(again) =
+            strip_initial_wake(&found, &self.cfg.wake_words).and_then(|rest| payload(&rest))
+        {
+            found = again;
+        }
+        Some(found)
+    }
+
+    /// За «ривер» уже целиком слышно слово, с которого «напиши» не начинается.
+    fn is_other_command(&self, raw: &str) -> bool {
+        let body = strip_leading_fillers(&normalize(&self.strip_repeated_wake(&normalize(raw))));
+        let mut words = body.split_whitespace();
+        let (Some(first), Some(_)) = (words.next(), words.next()) else {
+            return false;
+        };
+        !self.grammar.as_ref().is_some_and(|grammar| {
+            grammar
+                .intents
+                .iter()
+                .filter(|intent| intent.kind == IntentKind::Dictate)
+                .flat_map(|intent| &intent.triggers)
+                .any(|trigger| normalize(trigger).split_whitespace().next() == Some(first))
+        })
+    }
+
+    /// «Напиши» и «напиши в» могут оказаться началом другой команды, если пользователь завёл
+    /// такую в редакторе («напиши в чат»).
+    fn may_become_other_command(&self, raw: &str) -> bool {
+        let body = format!("{} ", self.strip_repeated_wake(&normalize(raw)));
+        self.grammar.as_ref().is_some_and(|grammar| {
+            grammar
+                .intents
+                .iter()
+                .filter(|intent| intent.enabled && intent.kind != IntentKind::Dictate)
+                .flat_map(|intent| &intent.triggers)
+                .any(|trigger| normalize(trigger).starts_with(&body))
+        })
+    }
+
+    /// Фраза простоя с места, где сказано «ривер»: сколько сэмплов перед ним и текст «как
+    /// сказано». Перед «ривер» может быть другая речь или вдох — тогда слово берётся там,
+    /// где его слышал детектор, и только если за ним «напиши» или перед ним пауза
+    /// (`mid_phrase_wake`), как при разборе законченной фразы.
+    fn phrase_from_wake(&mut self) -> Option<(usize, String)> {
+        let phrase = self.segmenter.phrase_audio();
+        let heard = self.spot_age.or(self.spot_hint);
+        let from = heard.map_or(0, |age| {
+            phrase.len().saturating_sub(age + samples(SPOT_LOOKBACK_MS))
+        });
+        let audio = &phrase[from..];
+        let timed = self.asr.transcribe_timed(audio).ok()?;
+        if strip_initial_wake(&timed.text, &self.cfg.wake_words).is_some() {
+            // Тот же звук: модель отдаёт уже готовый результат.
+            return Some((from, self.asr.transcribe_verbatim(audio).ok()?));
+        }
+        heard?;
+        let grammar = self.grammar.as_ref()?;
+        let dictates = |text: &str| {
+            grammar
+                .match_trigger(text)
+                .is_some_and(|matched| matched.intent.kind == IntentKind::Dictate)
+        };
+        let at = mid_phrase_wake(&timed, audio, &self.cfg.wake_words, &dictates)?;
+        let raw = self.asr.transcribe_verbatim(&audio[at..]).ok()?;
+        strip_initial_wake(&normalize(&raw), &self.cfg.wake_words)?;
+        Some((from + at, raw))
+    }
+
+    /// Посреди фразы слышно «ривер напиши» — диктовка начинается сразу: сигнал говорит «можно
+    /// диктовать», а текст печатается по ходу речи, а не одним блоком после паузы. `idle` —
+    /// фраза простоя (тогда перед командой обязано быть wake-слово). Фраза при этом не
+    /// обрывается, её конец разберёт `opening_segment` так же, как обычный старт диктовки.
+    ///
+    /// Раньше «напиши» без единого слова цели ждало полной паузы конца фразы (0,6–0,9 с)
+    /// и распознавания после неё. Команду повторяли, не дождавшись ответа, и повтор
+    /// попадал в текст.
     fn try_open_dictation(&mut self, idle: bool, out: &mut Vec<EngineEvent>) -> bool {
         // В lazy-режиме wake детектора подтверждает большая модель — по частичному тексту
         // так же, как при досрочном конце команды (`try_fast_end`). Раньше здесь диктовка
         // ждала конца всей первой фразы: «ривер напиши …» одним духом начинало печатать
         // через 10–20 с, и маскот за это время успевал уйти.
         let mut notes = Vec::new();
+        let mut before_wake = 0;
         let raw = if idle && self.strict_spotted_wake {
             let audio_len = self.segmenter.current_audio().len();
             if !self.spot_age.is_some_and(|age| age <= audio_len + samples(SPOT_GRACE_MS)) {
@@ -1855,8 +2068,24 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 Some(confirmed) => confirmed.text,
                 None => return false,
             }
+        } else if idle {
+            let Some((from, raw)) = self.phrase_from_wake() else {
+                return false;
+            };
+            before_wake = from;
+            // Детектор сомневался, а модель подтвердила «ривер» в начале фразы: сигнал сейчас,
+            // не после паузы. Посреди речи сигнала нет — ждём команду.
+            if from == 0 && self.spot_age.is_none() && self.spot_hint.is_some() {
+                out.push(EngineEvent::Log(
+                    "wake: the main model confirmed the rejected candidate".into(),
+                ));
+                self.spot_age = self.spot_hint.take();
+                self.spot_at_start = true;
+                out.push(EngineEvent::WakeSpotted);
+            }
+            raw
         } else {
-            let Ok(raw) = self.asr.transcribe_verbatim(self.segmenter.current_audio()) else {
+            let Ok(raw) = self.asr.transcribe_verbatim(self.segmenter.phrase_audio()) else {
                 return false;
             };
             raw
@@ -1865,22 +2094,27 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             return false;
         }
         let Some(skip) = self.opening_skip(&raw) else {
+            self.open_ruled_out = self.is_other_command(&raw);
             return false;
         };
-        if raw.split_whitespace().count() <= skip {
+        if self.may_become_other_command(&raw) {
             return false;
         }
         out.append(&mut notes);
+        self.segmenter.drop_start(before_wake);
         out.push(EngineEvent::DictationStart);
         out.push(EngineEvent::State("listening"));
         self.dictation_lang = None;
+        self.held_wake = None;
         self.spot_age = None;
         self.spot_pending = None;
+        self.spot_hint = None;
         self.idle_speech_age = None;
         let (pre_roll, soft_max, max) = DICTATION_LIMITS;
         self.segmenter.set_limits(pre_roll, soft_max, max);
         self.segmenter
             .set_end_silence_ms(self.cfg.dictation_pause_ms);
+        self.live_partial_ms = LIVE_PARTIAL_MIN_MS;
         self.mode = Mode::Dictating(DictationState {
             idle_remaining: samples(self.cfg.dictation_idle_ms.max(1_000)),
             speech_started: true,
@@ -1915,13 +2149,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             }
         };
         let body = self.strip_repeated_wake(&timed.text);
-        let payload = self
-            .grammar
-            .as_ref()
-            .and_then(|grammar| grammar.match_trigger(&body))
-            .filter(|matched| matched.intent.kind == IntentKind::Dictate)
-            .map(|matched| matched.payload);
-        match payload {
+        match self.dictation_payload(&body) {
             Some(payload) => {
                 self.first_dictation_text(audio, &timed, &payload, out);
                 if matches!(self.mode, Mode::Dictating(_)) {
@@ -1932,6 +2160,34 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
     }
 
+    /// За «ривер напиши» слышны уже хотя бы два слова текста: команда отрезается от идущей
+    /// фразы, и дальше это обычный кусок диктовки. Иначе первый кусок в конце распознавался
+    /// дважды — целиком и без команды, по 1–2 с на длинном, — а по ходу речи печаталось не
+    /// то, что выйдет в конце. Звук тот же, что у только что посчитанного варианта, поэтому
+    /// модель здесь не работает.
+    fn cut_opening(&mut self) {
+        let Ok(timed) = self.asr.transcribe_timed(self.segmenter.phrase_audio()) else {
+            return;
+        };
+        let words = timed.text.split_whitespace().count();
+        let Some(skip) = self.opening_skip(&timed.text) else {
+            return;
+        };
+        if skip == 0 || timed.words.len() != words || words < skip + 2 {
+            return;
+        }
+        let payload = self
+            .dictation_payload(&self.strip_repeated_wake(&timed.text))
+            .unwrap_or_default();
+        self.dictation_lang = leading_language_switch(&payload).map(|(lang, _)| lang);
+        let start_s = text_start(&timed, skip);
+        self.segmenter
+            .drop_start((start_s.max(0.0) * SAMPLE_RATE as f32) as usize);
+        if let Mode::Dictating(state) = &mut self.mode {
+            state.opening = false;
+        }
+    }
+
     /// Текст после «напиши» в той же фразе. По таймингу слов вырезается звук цели, и он
     /// распознаётся заново обеими моделями — так «ривер напиши hello» даёт английский текст.
     /// Без тайминга — русский вариант всей фразы без первых `skip` слов.
@@ -1939,7 +2195,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         let heard_words = timed.text.split_whitespace().count();
         if timed.words.len() == heard_words && skip > 0 && skip <= timed.words.len() {
             let start_s = match timed.words.get(skip) {
-                Some(word) => (word.start - 0.15).max(timed.words[skip - 1].end),
+                Some(_) => text_start(timed, skip),
                 // Цели русская модель не услышала: берём всё после триггера. Конец последнего
                 // слова в тайминге растянут до конца записи, поэтому он оценивается по длине
                 // слова (~0,1 с на букву).
@@ -1977,6 +2233,8 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         let (pre_roll, soft_max, max) = DICTATION_LIMITS;
         self.prepare_segmenter(self.cfg.dictation_pause_ms);
         self.segmenter.set_limits(pre_roll, soft_max, max);
+        // Новый кусок короткий, ритм прошлого длинного ему не нужен.
+        self.live_partial_ms = LIVE_PARTIAL_MIN_MS;
         self.mode = Mode::Dictating(DictationState {
             idle_remaining: samples(self.cfg.dictation_idle_ms.max(1_000)),
             speech_started: false,
@@ -1987,6 +2245,44 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         });
         self.mute_remaining = 0;
         self.mode_epoch = self.mode_epoch.wrapping_add(1);
+    }
+
+    /// Весь текст — одно wake-слово.
+    fn is_wake_word(&self, text: &str) -> bool {
+        let text = normalize(text);
+        !text.is_empty() && self.cfg.wake_words.iter().any(|wake| normalize(wake) == text)
+    }
+
+    /// Текст куска без одинокого «ривер» в конце; само слово — в `held_wake`.
+    fn hold_trailing_wake(&mut self, text: String) -> String {
+        let trimmed = text.trim_end();
+        let start = trimmed
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        if !self.is_wake_word(&trimmed[start..]) {
+            return text;
+        }
+        self.held_wake = Some(trimmed[start..].to_string());
+        trimmed[..start].trim_end().to_string()
+    }
+
+    /// Кусок после придержанного «ривер»: повторённое «напиши» — долой вместе с «ривер»,
+    /// иначе это был обычный текст, и слово возвращается на место.
+    fn after_held_wake(&self, wake: &str, text: &str) -> String {
+        match self.opening_skip(text) {
+            Some(skip) => trim_words(text, skip, 0),
+            None => format!("{wake} {text}"),
+        }
+    }
+
+    /// «Ривер» — пауза — «стоп», «отмена» или «отправь»: команда, разорванная между кусками.
+    fn completes_held_wake(&self, wake: &str, raw: &str) -> bool {
+        self.is_control_command(raw)
+            || self
+                .text_before_send(&format!("{wake} {raw}"))
+                .is_some_and(|text| text.is_empty())
     }
 
     /// Законченный кусок диктовки: фраза остановки, новая команда с wake-словом или текст.
@@ -2014,6 +2310,15 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 self.return_to_idle(true, out);
                 return;
             }
+        };
+        let mut held = self.held_wake.take();
+        let raw = match &held {
+            Some(wake) if self.completes_held_wake(wake, &raw) => {
+                let whole = format!("{wake} {raw}");
+                held = None;
+                whole
+            }
+            _ => raw,
         };
         let norm = normalize(&raw);
         let stop_phrases = self
@@ -2107,6 +2412,16 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
 
         let text = self.dictation_text_with(audio, raw, opinion);
+        let text = match held {
+            Some(wake) if text.trim().is_empty() => {
+                // Шум между «ривер» и продолжением: ждём дальше.
+                self.held_wake = Some(wake);
+                text
+            }
+            Some(wake) => self.after_held_wake(&wake, &text),
+            None => text,
+        };
+        let text = self.hold_trailing_wake(text);
         if !text.trim().is_empty() {
             out.push(EngineEvent::Dictation(text));
         }
@@ -2473,6 +2788,8 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
         self.spot_age = None;
         self.spot_pending = None;
+        self.spot_hint = None;
+        self.held_wake = None;
         self.idle_speech_age = None;
         self.mode = Mode::Idle;
         self.mute_remaining = 0;
@@ -4078,6 +4395,268 @@ mod tests {
         assert!(!events
             .iter()
             .any(|event| matches!(event, EngineEvent::Command { .. })));
+    }
+
+    /// Модель для тестов: каждое слово — участок звука своей амплитуды. Слышит ровно то, что
+    /// ей дали, с таймингом слов, — обрезка и границы кусков видны в тексте.
+    struct WordsAsr(Rc<Cell<usize>>);
+
+    const WORDS: [&str; 14] = [
+        "ривер", "напиши", "ну", "вот", "купи", "хлеб", "стоп", "отправь", "потом", "молоко",
+        "он", "сказал", "в", "чат",
+    ];
+
+    fn marker(word: &str) -> i16 {
+        1_000 * (1 + WORDS.iter().position(|w| *w == word).unwrap() as i16)
+    }
+
+    impl Transcriber for WordsAsr {
+        fn transcribe(&mut self, pcm: &[i16]) -> anyhow::Result<String> {
+            Ok(self.transcribe_timed(pcm)?.text)
+        }
+
+        fn transcribe_timed(&mut self, pcm: &[i16]) -> anyhow::Result<Timed> {
+            self.0.set(self.0.get() + 1);
+            let mut words: Vec<crate::speech::TimedWord> = Vec::new();
+            let mut start = 0;
+            while start < pcm.len() {
+                let len = pcm[start..].iter().take_while(|s| **s == pcm[start]).count();
+                // Меньше 100 мс слова модель не разберёт.
+                if pcm[start] != 0 && len >= samples(100) {
+                    words.push(crate::speech::TimedWord {
+                        text: WORDS[(pcm[start] / 1_000 - 1) as usize].into(),
+                        start: start as f32 / SAMPLE_RATE as f32,
+                        end: (start + len) as f32 / SAMPLE_RATE as f32,
+                    });
+                }
+                start += len;
+            }
+            let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            Ok(Timed { text, words })
+        }
+    }
+
+    /// Детектор для тестов: «ривер» он слышит всегда, а принимает — как велено.
+    struct WordSpotter {
+        accept: bool,
+        heard: usize,
+        hint: bool,
+    }
+
+    impl WakeSpotter for WordSpotter {
+        fn feed(&mut self, pcm: &[i16]) -> bool {
+            let count = pcm.iter().filter(|s| **s == marker("ривер")).count();
+            let before = self.heard;
+            self.heard = if count == 0 { 0 } else { before + count };
+            let now = before < samples(300) && self.heard >= samples(300);
+            self.hint |= now && !self.accept;
+            now && self.accept
+        }
+        fn reset(&mut self) {
+            self.heard = 0;
+        }
+        fn set_wake_words(&mut self, _wake_words: &[String]) {}
+        fn take_hint(&mut self) -> bool {
+            std::mem::take(&mut self.hint)
+        }
+    }
+
+    struct Scene {
+        engine: Engine<WordsAsr, MockVoiceDetector>,
+        calls: Rc<Cell<usize>>,
+        clock: usize,
+        events: Vec<(usize, EngineEvent)>,
+    }
+
+    impl Scene {
+        /// Настройки — как в программе: полные паузы, живая печать.
+        fn new(accept: bool) -> Self {
+            let calls = Rc::new(Cell::new(0));
+            let cfg = EngineConfig {
+                wake_pause_ms: 600,
+                command_pause_ms: 900,
+                dictation_pause_ms: 800,
+                dictation_idle_ms: 3_000,
+                dictation_live: true,
+                signal_mute_ms: 0,
+                ..EngineConfig::default()
+            };
+            let mut engine = Engine::new(cfg, WordsAsr(calls.clone()), MockVoiceDetector::new().0);
+            engine.set_grammar(Grammar::defaults());
+            engine.set_wake_spotter(Some(Box::new(WordSpotter { accept, heard: 0, hint: false })));
+            let mut scene = Self { engine, calls, clock: 0, events: Vec::new() };
+            scene.silence(500);
+            scene
+        }
+
+        fn push(&mut self, pcm: &[i16]) {
+            for chunk in pcm.chunks(320) {
+                self.clock += chunk.len();
+                for event in self.engine.push_audio(chunk) {
+                    self.events.push((self.clock * 1_000 / SAMPLE_RATE as usize, event));
+                }
+            }
+        }
+
+        fn silence(&mut self, ms: u32) -> &mut Self {
+            self.push(&vec![0; samples(ms)]);
+            self
+        }
+
+        /// Слова подряд, по 400 мс, через 40 мс. Возвращает, когда договорено последнее (мс).
+        fn say(&mut self, words: &str) -> usize {
+            for word in words.split_whitespace() {
+                self.push(&vec![marker(word); samples(400)]);
+                self.push(&vec![0; samples(40)]);
+            }
+            self.clock * 1_000 / SAMPLE_RATE as usize - 40
+        }
+
+        fn at(&self, wanted: impl Fn(&EngineEvent) -> bool) -> Vec<usize> {
+            self.events.iter().filter(|(_, e)| wanted(e)).map(|(at, _)| *at).collect()
+        }
+
+        fn started(&self) -> Vec<usize> {
+            self.at(|e| matches!(e, EngineEvent::DictationStart))
+        }
+
+        fn typed(&self) -> Vec<String> {
+            dictated(&self.events.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>())
+        }
+    }
+
+    #[test]
+    fn bare_dictation_command_opens_without_waiting_for_the_end_of_the_phrase() {
+        // Принят детектор или отверг («нет паузы перед словом») — диктовка открывается сразу.
+        for accept in [true, false] {
+            let mut scene = Scene::new(accept);
+            let said = scene.say("ривер напиши");
+            scene.silence(700);
+            let started = scene.started();
+            assert_eq!(started.len(), 1, "{accept}: {:?}", scene.events);
+            assert!(started[0] <= said + 200, "{accept}: {started:?}, said {said}");
+            // И сигнал есть в обоих случаях, раньше диктовки.
+            let signal = scene.at(|e| matches!(e, EngineEvent::WakeSpotted));
+            assert_eq!(signal.len(), 1, "{accept}: {:?}", scene.events);
+            assert!(signal[0] < started[0]);
+            scene.say("купи хлеб");
+            scene.silence(1_000);
+            assert_eq!(scene.typed(), ["купи хлеб"], "{accept}");
+        }
+    }
+
+    #[test]
+    fn dictation_command_after_other_speech_leaves_that_speech_out() {
+        let mut scene = Scene::new(false);
+        let said = scene.say("ну вот ривер напиши");
+        scene.silence(300);
+        assert!(scene.started().iter().all(|at| *at <= said + 200), "{:?}", scene.events);
+        assert_eq!(scene.started().len(), 1, "{:?}", scene.events);
+        scene.say("купи хлеб");
+        scene.silence(1_000);
+        assert_eq!(scene.typed(), ["купи хлеб"], "{:?}", scene.events);
+        // Детектор промолчал совсем — то же самое, но по концу фразы.
+        let mut scene = Scene::new(false);
+        scene.engine.set_wake_spotter(None);
+        scene.say("ну вот ривер напиши");
+        scene.silence(1_000);
+        assert_eq!(scene.started().len(), 1, "{:?}", scene.events);
+        assert!(scene.typed().is_empty());
+    }
+
+    #[test]
+    fn rejected_candidate_alone_starts_nothing() {
+        let mut scene = Scene::new(false);
+        scene.say("он сказал ривер потом");
+        scene.silence(1_000);
+        assert!(
+            scene.events.iter().all(|(_, e)| matches!(e, EngineEvent::Log(_))),
+            "{:?}",
+            scene.events
+        );
+    }
+
+    #[test]
+    fn repeated_command_is_not_dictated() {
+        // Повторили в той же фразе.
+        let mut scene = Scene::new(true);
+        scene.say("ривер напиши ривер напиши купи хлеб");
+        scene.silence(1_000);
+        assert_eq!(scene.typed(), ["купи хлеб"], "{:?}", scene.events);
+        assert_eq!(scene.started().len(), 1, "{:?}", scene.events);
+
+        // Повтор разорван паузой: «ривер» кончает один кусок, «напиши» начинает следующий.
+        let mut scene = Scene::new(true);
+        scene.say("ривер напиши ривер");
+        scene.silence(1_000).say("напиши купи хлеб");
+        scene.silence(1_000);
+        assert_eq!(scene.typed(), ["купи хлеб"], "{:?}", scene.events);
+
+        // Без «ривер» это текст: «напиши …» диктуют помощнику.
+        let mut scene = Scene::new(true);
+        scene.say("ривер напиши");
+        scene.silence(1_000).say("напиши купи хлеб");
+        scene.silence(1_000);
+        assert_eq!(scene.typed(), ["напиши купи хлеб"], "{:?}", scene.events);
+    }
+
+    #[test]
+    fn wake_word_at_the_end_of_a_piece_waits_for_the_next_one() {
+        let run = |next: &str| {
+            let mut scene = Scene::new(true);
+            scene.say("ривер напиши купи хлеб ривер");
+            scene.silence(1_000);
+            assert_eq!(scene.typed(), ["купи хлеб"]);
+            scene.say(next);
+            scene.silence(4_500);
+            let ends: Vec<EngineEvent> = scene
+                .events
+                .iter()
+                .filter(|(_, e)| matches!(e, EngineEvent::DictationEnd(_)))
+                .map(|(_, e)| e.clone())
+                .collect();
+            (scene.typed(), ends)
+        };
+        let end = |reason| vec![EngineEvent::DictationEnd(reason)];
+        assert_eq!(run("стоп"), (vec!["купи хлеб".into()], end(DictationEndReason::Stopped)));
+        assert_eq!(run("отправь"), (vec!["купи хлеб".into()], end(DictationEndReason::Sent)));
+        // Не команда — слово остаётся в тексте.
+        assert_eq!(
+            run("потом молоко"),
+            (vec!["купи хлеб".into(), "ривер потом молоко".into()], end(DictationEndReason::Silence))
+        );
+        assert_eq!(
+            run(""),
+            (vec!["купи хлеб".into(), "ривер".into()], end(DictationEndReason::Silence))
+        );
+    }
+
+    #[test]
+    fn dictation_does_not_take_over_a_longer_command() {
+        let mut grammar = Grammar::defaults();
+        let mut chat = grammar
+            .intents
+            .iter()
+            .find(|intent| intent.kind == IntentKind::Search)
+            .unwrap()
+            .clone();
+        chat.id = "search_chat".into();
+        chat.triggers = vec!["напиши в чат".into()];
+        grammar.intents.push(chat);
+        let mut scene = Scene::new(true);
+        scene.engine.set_grammar(grammar);
+        scene.say("ривер напиши в чат купи хлеб");
+        scene.silence(1_000);
+        assert!(scene.started().is_empty(), "{:?}", scene.events);
+        assert_eq!(scene.at(|e| matches!(e, EngineEvent::Command { .. })).len(), 1);
+    }
+
+    #[test]
+    fn idle_talk_is_recognized_once() {
+        let mut scene = Scene::new(true);
+        scene.say("ну вот он сказал");
+        scene.silence(1_000);
+        assert_eq!(scene.calls.get(), 1);
     }
 
     #[test]

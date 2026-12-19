@@ -21,6 +21,9 @@ pub struct SegmenterConfig {
 /// Пауза, завершающая фразу после мягкого предела длины.
 const SOFT_END_SILENCE_MS: u32 = 250;
 
+/// Сколько тишины в конце остаётся у готовой фразы.
+pub const KEEP_SILENCE_MS: u32 = 200;
+
 impl Default for SegmenterConfig {
     fn default() -> Self {
         Self {
@@ -234,12 +237,7 @@ impl Segmenter {
             return None;
         }
 
-        let keep_silence = self.trailing_silence_samples.min(samples(200));
-        let speech_end = self
-            .current_audio
-            .len()
-            .saturating_sub(self.trailing_silence_samples);
-        let output_len = speech_end.saturating_add(keep_silence);
+        let output_len = self.phrase_audio().len();
         self.current_audio[output_len..].fill(0);
         self.current_audio.truncate(output_len);
 
@@ -292,6 +290,36 @@ impl Segmenter {
         }
     }
 
+    /// Звук идущей фразы ровно таким, каким его отдаст `SpeechEnd`, если речь больше не
+    /// продолжится. Распознанное на паузе по нему — уже окончательный текст: модель помнит
+    /// последний звук и второй раз его не считает.
+    pub fn phrase_audio(&self) -> &[i16] {
+        if !self.active {
+            return &[];
+        }
+        let speech_end = self
+            .current_audio
+            .len()
+            .saturating_sub(self.trailing_silence_samples);
+        let keep = self.trailing_silence_samples.min(samples(KEEP_SILENCE_MS));
+        &self.current_audio[..speech_end + keep]
+    }
+
+    /// Отрезать начало идущей фразы: команда началась не с него («ну вот, ривер, напиши»).
+    pub fn drop_start(&mut self, count: usize) {
+        if !self.active {
+            return;
+        }
+        let count = count.min(
+            self.current_audio
+                .len()
+                .saturating_sub(self.trailing_silence_samples),
+        );
+        self.current_audio[..count].fill(0);
+        self.current_audio.drain(..count);
+        self.phrase_samples = self.phrase_samples.saturating_sub(count);
+    }
+
     /// Сброс с затиранием всех буферов нулями (приватность: голос не остаётся в RAM).
     pub fn reset(&mut self) {
         self.scrub_working_buffers();
@@ -326,6 +354,37 @@ fn zero_vec(buf: &mut Vec<i16>) {
 mod tests {
     use super::{SegmentEvent, Segmenter, SegmenterConfig};
     use crate::speech::VoiceDetector;
+
+    #[test]
+    fn phrase_audio_is_what_the_finished_phrase_will_be() {
+        let mut segmenter = Segmenter::new(SegmenterConfig {
+            end_silence_ms: 600,
+            ..SegmenterConfig::default()
+        });
+        let mut vad = MarkerVad::new(160);
+        segmenter.push(&vec![1_000; super::samples(400)], &mut vad);
+        segmenter.push(&vec![0; super::samples(300)], &mut vad);
+        let early = segmenter.phrase_audio().to_vec();
+        let events = segmenter.push(&vec![0; super::samples(400)], &mut vad);
+        let Some(SegmentEvent::SpeechEnd(audio)) = events.into_iter().next() else {
+            panic!("the phrase did not end");
+        };
+        assert_eq!(early, audio);
+        assert!(segmenter.phrase_audio().is_empty());
+    }
+
+    #[test]
+    fn drop_start_leaves_only_the_rest_of_the_phrase() {
+        let mut segmenter = Segmenter::new(SegmenterConfig::default());
+        let mut vad = MarkerVad::new(160);
+        segmenter.push(&vec![1_000; super::samples(1_000)], &mut vad);
+        let whole = segmenter.current_audio().len();
+        segmenter.drop_start(super::samples(700));
+        assert_eq!(segmenter.current_audio().len(), whole - super::samples(700));
+        // Больше, чем есть: фраза не ломается, остаётся пустой и живой.
+        segmenter.drop_start(usize::MAX);
+        assert!(segmenter.current_audio().is_empty() && segmenter.in_speech());
+    }
 
     struct MarkerVad {
         frame_len: usize,
