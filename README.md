@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.0-27E6AA?style=flat-square&labelColor=0b1512" alt="version 1.0.0">
+  <img src="https://img.shields.io/badge/version-1.0.1-27E6AA?style=flat-square&labelColor=0b1512" alt="version 1.0.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-27E6AA?style=flat-square&labelColor=0b1512" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-27E6AA?style=flat-square&labelColor=0b1512" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/Rust-native%20UI-27E6AA?style=flat-square&labelColor=0b1512" alt="Rust, native UI">
