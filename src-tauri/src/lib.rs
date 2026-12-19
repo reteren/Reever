@@ -258,6 +258,8 @@ pub fn run() {
     if signal_existing_instance_or_register() {
         return;
     }
+    // Загрузка моделей на старте — тоже работа, которую ждут.
+    winutil::set_full_speed(true);
     let app = AppHandle::new();
     if let Err(e) = setup(&app) {
         eprintln!("[reever] start failed: {e}");

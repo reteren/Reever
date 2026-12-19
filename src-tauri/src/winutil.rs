@@ -13,6 +13,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOW,
 };
 
+/// Полная скорость, пока Reever слушает фразу и распознаёт её (`true`); в тишине — как решит
+/// Windows (`false`). Окна у Reever обычно нет, и Windows 11 считает его фоновым: переводит на
+/// экономные ядра с пониженной частотой, и фраза распознаётся в 4–10 раз дольше (i7-14700KF,
+/// 2 с звука: 600–1800 мс вместо 140–190, examples/reaction_probe.rs). Детектору «ривер» в
+/// тишине хватает и экономных ядер — там решение остаётся за Windows, ради батареи ноутбука.
+/// Приоритет процесса не меняется: игре или записи экрана Reever не мешает. Повторный вызов
+/// с тем же значением ничего не делает. На Windows без такой настройки — тоже.
+pub fn set_full_speed(on: bool) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    static CURRENT: AtomicU8 = AtomicU8::new(0);
+    let wanted = if on { 2 } else { 1 };
+    if CURRENT.swap(wanted, Ordering::Relaxed) == wanted {
+        return true;
+    }
+    // Бит в ControlMask — «решаю сам», тот же бит в StateMask не взведён — «не замедлять».
+    // Пустая ControlMask возвращает решение системе.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        StateMask: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&state).cast::<c_void>(),
+            std::mem::size_of_val(&state) as u32,
+        )
+    }
+    .is_ok()
+}
+
 /// Развернуть %ENV% в строке (полная поддержка через WinAPI).
 pub fn expand_env(s: &str) -> String {
     if !s.contains('%') {

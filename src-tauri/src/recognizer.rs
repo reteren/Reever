@@ -650,6 +650,8 @@ fn run_inner(app: &AppHandle, cfg: &ReeverConfig, shared: &Arc<SharedState>) -> 
         for event in events {
             worker.handle(&mut engine, event);
         }
+        // Речь началась или идёт команда, диктовка — модель вот-вот понадобится.
+        crate::winutil::set_full_speed(!engine.can_keep_warm());
         crate::events::set_wake_phrase(engine.wake_phrase_open());
         if activity {
             last_activity = std::time::Instant::now();
