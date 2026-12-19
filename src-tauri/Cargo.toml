@@ -1,6 +1,6 @@
 [package]
 name = "reever"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 license = "MIT"
 description = "Reever — offline voice launcher for Windows"
