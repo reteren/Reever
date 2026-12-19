@@ -128,6 +128,7 @@ impl Ctx<'_> {
                 (x, self.t("example.key", &[("keys", keys)]))
             }
             IntentKind::Index => (format!("{wake} {trigger}"), self.t("example.index", &[])),
+            IntentKind::Send => (format!("{wake} {trigger}"), self.t("example.send", &[])),
             IntentKind::Find => (x, self.t("example.findBoth", &[])),
             IntentKind::FindFolder => (x, self.t("example.findFolders", &[])),
             IntentKind::FindFile => (x, self.t("example.findFiles", &[])),

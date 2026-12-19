@@ -174,7 +174,14 @@ pub fn route_with(
         return Route::Unknown;
     }
 
-    if let Some(trigger) = grammar.match_trigger_nemora(&text, nemora) {
+    // «отправь» целиком — Enter; «отправь маме привет» — не эта команда, разбирается дальше
+    if grammar.is_send(&text) {
+        return Route::Key(vec!["enter".into()]);
+    }
+    if let Some(trigger) = grammar
+        .match_trigger_nemora(&text, nemora)
+        .filter(|trigger| trigger.intent.kind != IntentKind::Send)
+    {
         let mut payloads = vec![trigger.payload.trim().to_string()];
         let alt_payload = alt
             .map(|alt| strip_leading_fillers(&normalize(alt)))
@@ -249,7 +256,7 @@ pub fn route_with(
             IntentKind::Index => Route::Index(join_cjk(&payloads[0])),
             IntentKind::Dictate => Route::Dictate(join_cjk(&payloads[0])),
             // разобрано выше
-            IntentKind::Music => Route::Unknown,
+            IntentKind::Music | IntentKind::Send => Route::Unknown,
             IntentKind::Find | IntentKind::FindFolder | IntentKind::FindFile => Route::Find {
                 scope: match trigger.intent.kind {
                     IntentKind::FindFolder => crate::find::FindScope::Folder,
@@ -1405,6 +1412,22 @@ mod tests {
                 other => panic!("{heard}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn send_presses_enter_only_as_a_whole_command() {
+        let grammar = Grammar::defaults();
+        let actions = Vec::new();
+        for text in ["отправь", "отправить", "отошли", "send", "send it"] {
+            match route(text, &grammar, &actions, THRESHOLD) {
+                Route::Key(keys) => {
+                    assert_eq!(crate::keys::describe(&crate::keys::parse(&keys[0]).unwrap()), "Enter", "{text}")
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let other = route("отправь маме привет", &grammar, &actions, THRESHOLD);
+        assert!(matches!(other, Route::NoAction(_)), "{other:?}");
     }
 
     #[test]

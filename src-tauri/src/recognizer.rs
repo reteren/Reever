@@ -1093,6 +1093,8 @@ struct Dictation {
     /// сменилось). Ждёт поле, чтобы текст не разбился между полем и буфером; в конце
     /// диктовки остаток уходит в буфер обмена.
     pending: String,
+    /// Часть текста поле так и не нашла (ушла в буфер обмена или пропущена).
+    lost_text: bool,
 }
 
 /// Сколько готовый кусок ждёт поле ввода: фокус в WebView на миг уходит на контейнер,
@@ -1601,6 +1603,7 @@ impl Worker<'_> {
             return;
         };
         let rest = std::mem::take(&mut session.pending);
+        session.lost_text = true;
         if !clipboard_enabled {
             ui_log(self.app, crate::msg!("log.dictation.dropped"));
             return;
@@ -1638,6 +1641,7 @@ impl Worker<'_> {
             }
         }
         self.settle_pending();
+        let sent = reason != DictationEndReason::Sent || self.send_dictated();
         let session = self.dictation.take().unwrap_or_default();
         let why = crate::uilang::text(
             crate::uilang::current(),
@@ -1647,6 +1651,7 @@ impl Worker<'_> {
                 DictationEndReason::Command => "dictation.end.command",
                 DictationEndReason::Error => "dictation.end.error",
                 DictationEndReason::Cancelled => "dictation.end.cancelled",
+                DictationEndReason::Sent => "dictation.end.sent",
             },
         );
         let summary = if session.clipboard.is_empty() {
@@ -1660,11 +1665,29 @@ impl Worker<'_> {
             )
         };
         ui_log(self.app, summary);
+        if !sent {
+            ui_log(self.app, crate::msg!("log.dictation.notSent"));
+        }
         match reason {
             DictationEndReason::Command => {}
             DictationEndReason::Error => self.sound("error.wav"),
+            DictationEndReason::Sent if !sent => self.sound("error.wav"),
             _ => self.sound("success.wav"),
         }
+    }
+
+    /// «Ривер отправь»: Enter в то же поле. Если часть текста туда не попала (лежит в буфере
+    /// обмена или пропущена), Enter не нажимается — ушёл бы обрывок сообщения.
+    fn send_dictated(&mut self) -> bool {
+        if self.dictation.as_ref().is_some_and(|session| session.lost_text) {
+            return false;
+        }
+        let Some(target) = self.dictation_target(FIELD_WAIT) else {
+            return false;
+        };
+        // Поля в браузере и Electron обрабатывают набранное с задержкой (как в webchat.rs).
+        std::thread::sleep(Duration::from_millis(150));
+        typing::press_enter(target)
     }
 
     /// «Ривер отмена» в диктовке: стереть напечатанное (пока окно то же) и вернуть буфер

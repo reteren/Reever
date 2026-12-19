@@ -94,6 +94,7 @@ The defaults below are English. Every phrase, including the wake word itself, ca
 | `reever kill notepad` | ends a program like Task Manager does |
 | `reever calculate 33 times 78` | answers in the Windows calculator |
 | `reever type ...` | dictation into the field with the cursor |
+| `reever send` | ends dictation and presses Enter, so a chat message goes out. Without dictation it just presses Enter |
 | `reever listen` | writes down what the computer is playing |
 | `reever chatgpt ...` · `reever claude ...` · `reever gemini ...` | asks the chat in your browser |
 | `reever press ctrl shift s` | presses a key or a shortcut |
@@ -167,6 +168,8 @@ Shutting down and restarting always ask first. Answer "yes" or "no" by voice or 
 ## Dictation
 
 "reever type ..." starts dictation into whatever has the text cursor: a browser field, a chat, Word, a code editor. Reever types each phrase after a short pause, and with "Type while speaking" it types word by word. Dictation ends after silence (3 s by default), on "stop typing", or when you say a new command with the wake word.
+
+To send a message without touching the keyboard, finish with "reever, send": "reever type I'll be there at seven, reever send". Reever types the rest of the text and presses Enter. "Send" without the wake word is ordinary text, so it never sends by accident. If part of the text did not get into the field, Enter is not pressed.
 
 Options in Settings, Dictation:
 

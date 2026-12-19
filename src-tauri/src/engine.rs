@@ -5,7 +5,7 @@ use crate::anglicism::Anglicisms;
 use crate::bilingual::{self, LangMode, Resolved, MIN_LID_DURATION_MS};
 use crate::commands::is_bare_verb;
 use crate::dictation::{
-    choose_language, language_switch, leading_language_switch, trailing_stop_words, trim_words,
+    choose_language, language_switch, leading_language_switch, text_before_tail, trailing_stop_words, trim_words,
 };
 use crate::grammar::{Grammar, IntentKind};
 use crate::segmenter::{SegmentEvent, Segmenter, SegmenterConfig};
@@ -114,6 +114,8 @@ pub enum DictationEndReason {
     Stopped,
     /// «Ривер отмена» — диктовка отменена, продиктованное стирается («ривер стоп» — `Stopped`).
     Cancelled,
+    /// «Ривер отправь» — допечатать и нажать Enter.
+    Sent,
     /// Сказали новую команду с wake-словом — она выполняется следом.
     Command,
     /// Ошибка распознавания.
@@ -1544,6 +1546,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 normalize(&found.payload)
             }
             // «выключи музыку», «лайкни», «что играет» — сказаны целиком, дослушивать нечего
+            Some(found) if found.intent.kind == IntentKind::Send => return found.payload.is_empty(),
             Some(found) if found.intent.kind == IntentKind::Music => {
                 let music = found.intent.music;
                 return !music.needs_target() && !music.optional_amount() && found.payload.is_empty();
@@ -1792,6 +1795,9 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         if skip < heard_words || !timed.words.is_empty() {
             let first = self.first_dictation_chunk(audio, timed, skip);
             let first = match control {
+                Some((DictationEndReason::Sent, drop)) => self
+                    .text_before_send(&first)
+                    .unwrap_or_else(|| trim_words(&first, 0, drop)),
                 Some((_, drop)) => trim_words(&first, 0, drop),
                 None => first,
             };
@@ -2022,6 +2028,19 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                 out.push(EngineEvent::Dictation(text));
             }
             out.push(EngineEvent::DictationEnd(DictationEndReason::Stopped));
+            self.return_to_idle(true, out);
+            return;
+        }
+
+        // «…ривер отправь»: текст перед командой — в поле, затем Enter. Язык текста выбирается
+        // как у любого куска; если выбранная модель команду не расслышала, отрезать её там
+        // нечем, и берётся текст основной.
+        if let Some(text) = self.text_before_send(&raw) {
+            if !text.is_empty() {
+                let whole = self.dictation_text_with(audio, raw, opinion);
+                out.push(EngineEvent::Dictation(self.text_before_send(&whole).unwrap_or(text)));
+            }
+            out.push(EngineEvent::DictationEnd(DictationEndReason::Sent));
             self.return_to_idle(true, out);
             return;
         }
@@ -2302,9 +2321,35 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         }
     }
 
-    /// «…ривер стоп» / «…ривер отмена» / «…стоп ввод» в конце фразы: чем закончить диктовку
-    /// и сколько последних слов (нормализованных) отрезать от текста.
+    /// Сколько последних слов `norm` — «ривер отправь» (`Grammar::is_send`). Только с
+    /// wake-словом: «отправь» само по себе бывает частью текста, а ушедшее сообщение не вернуть.
+    fn send_tail(&self, norm: &str) -> Option<usize> {
+        /// «ривер» и фраза из нескольких слов; в японском и китайском слово — один знак.
+        const MAX_WORDS: usize = 12;
+        let grammar = self.grammar.as_ref()?;
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        // От короткого хвоста к длинному: «ривер» ищется и вторым словом, и длинный хвост
+        // захватил бы слово текста перед ним.
+        (1..=words.len().min(MAX_WORDS)).find(|&take| {
+            let tail = words[words.len() - take..].join(" ");
+            strip_initial_wake(&tail, &self.cfg.wake_words).is_some_and(|rest| grammar.is_send(&rest))
+        })
+    }
+
+    /// Текст куска до «ривер отправь» в его конце; `None` — кусок так не заканчивается.
+    fn text_before_send(&self, raw: &str) -> Option<String> {
+        let norm = normalize(raw);
+        let take = self.send_tail(&norm)?;
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        Some(text_before_tail(raw, &words[words.len() - take..].join(" ")))
+    }
+
+    /// «…ривер стоп» / «…ривер отмена» / «…ривер отправь» / «…стоп ввод» в конце фразы: чем
+    /// закончить диктовку и сколько последних слов (нормализованных) отрезать от текста.
     fn trailing_control(&self, norm: &str) -> Option<(DictationEndReason, usize)> {
+        if let Some(words) = self.send_tail(norm) {
+            return Some((DictationEndReason::Sent, words));
+        }
         let stop_phrases = self
             .grammar
             .as_ref()
@@ -3949,6 +3994,62 @@ mod tests {
             &events,
             &EngineEvent::DictationEnd(DictationEndReason::Stopped)
         ));
+    }
+
+    #[test]
+    fn river_send_types_the_rest_and_sends() {
+        for (heard, text) in [
+            ("ривер отправь", &[][..]),
+            ("ривер, отправить.", &[]),
+            ("ривер send it", &[]),
+            ("буду в семь, ривер отправь", &["буду в семь"]),
+            ("как дела? Ривер, отправь сообщение", &["как дела?"]),
+        ] {
+            let mut engine = dictation_engine(&["ривер напиши", heard]);
+            engine.push_audio(&phrase(123, 700));
+            let events = engine.push_audio(&phrase(123, 200));
+            assert!(
+                contains(&events, &EngineEvent::DictationEnd(DictationEndReason::Sent)),
+                "{heard}: {events:?}"
+            );
+            assert_eq!(dictated(&events), text, "{heard}");
+            assert!(contains(&events, &EngineEvent::State("idle")));
+            assert!(!events.iter().any(|event| matches!(event, EngineEvent::Command { .. })));
+        }
+    }
+
+    #[test]
+    fn send_without_the_wake_word_stays_text() {
+        for heard in [
+            "отправь",
+            "и когда закончишь отправь",
+            "ривер отправь маме привет",
+            // слова, похожие на «ривер»
+            "перезапусти сервер, отправь",
+            "обнови драйвер, отправь",
+            "закончи ревью, отправь",
+            "поедем на север, отправь",
+        ] {
+            let mut engine = dictation_engine(&["ривер напиши", heard, heard]);
+            engine.push_audio(&phrase(123, 700));
+            let events = engine.push_audio(&phrase(123, 200));
+            assert!(
+                !contains(&events, &EngineEvent::DictationEnd(DictationEndReason::Sent)),
+                "{heard}: {events:?}"
+            );
+        }
+        let mut engine = dictation_engine(&["ривер напиши", "и когда закончишь отправь"]);
+        engine.push_audio(&phrase(123, 700));
+        let events = engine.push_audio(&phrase(123, 200));
+        assert_eq!(dictated(&events), ["и когда закончишь отправь"]);
+    }
+
+    #[test]
+    fn one_breath_dictation_can_end_with_river_send() {
+        let mut engine = dictation_engine(&["ривер напиши буду в семь ривер отправь"; 2]);
+        let events = engine.push_audio(&phrase(123, 700));
+        assert_eq!(dictated(&events), ["буду в семь"]);
+        assert!(contains(&events, &EngineEvent::DictationEnd(DictationEndReason::Sent)), "{events:?}");
     }
 
     #[test]

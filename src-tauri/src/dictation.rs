@@ -776,9 +776,38 @@ pub fn trim_words(raw: &str, drop_front: usize, drop_back: usize) -> String {
     words[drop_front..words.len() - drop_back].join(" ")
 }
 
+/// Текст до последних слов `tail` (нормализованных) — до «ривер отправь» в конце куска. Запятая
+/// или тире, оставшиеся перед командой, тоже долой: «Буду в семь, ривер, отправь» →
+/// «Буду в семь». Ищется по самому тексту, а не по числу слов: в китайском и японском
+/// слова пробелами не разделены, и счёт слов отрезал бы весь кусок.
+pub fn text_before_tail(raw: &str, tail: &str) -> String {
+    let count = tail.split_whitespace().count();
+    let before = raw
+        .char_indices()
+        .rev()
+        .find(|(start, _)| normalize(&raw[*start..]) == tail)
+        .map_or_else(|| trim_words(raw, 0, count), |(start, _)| raw[..start].to_string());
+    before
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '、' | '，'))
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_before_the_send_command_loses_the_dangling_comma() {
+        for (raw, tail, text) in [
+            ("Буду в семь, ривер, отправь.", "ривер отправь", "Буду в семь"),
+            ("Как дела? Ривер, отправь", "ривер отправь", "Как дела?"),
+            ("Ещё раз — ривер отправь сообщение", "ривер отправь сообщение", "Ещё раз"),
+            ("Ривер, отправь!", "ривер отправь", ""),
+            ("你好，river send", "river send", "你好"),
+        ] {
+            assert_eq!(text_before_tail(raw, tail), text, "{raw}");
+        }
+    }
 
     #[test]
     fn punctuation_off_drops_model_marks_and_sentence_capitals() {

@@ -12,7 +12,7 @@ use strsim::{jaro_winkler, levenshtein};
 use crate::actions::Action;
 use crate::textnorm::{comparison_forms, normalize, strip_leading_fillers};
 
-const GRAMMAR_VERSION: u32 = 20;
+const GRAMMAR_VERSION: u32 = 21;
 /// Версионированные дефолты дописываются старым пользователям, но не восстанавливаются
 /// после явного удаления намерения из грамматики актуальной версии.
 const ADDED_DEFAULT_INTENTS: &[(u32, &[&str])] = &[
@@ -32,6 +32,7 @@ const ADDED_DEFAULT_INTENTS: &[(u32, &[&str])] = &[
         20,
         &["music_repeat_one", "music_repeat_all", "music_repeat_off", "music_queue_next", "music_forward", "music_back"],
     ),
+    (21, &["send"]),
 ];
 /// Команды Неморы (nemora.rs): в грамматике всегда, но действуют и видны, только пока
 /// Немора установлена (`set_nemora_installed`).
@@ -181,6 +182,35 @@ const ADDED_DEFAULT_TRIGGERS: &[(u32, &str, &str)] = &[
 /// нечаянно совпали бы с русской речью. Японские глаголы стоят в конце фразы
 /// («メモ帳を開いて») — их `match_trigger` ищет и в конце (`TRAILING_LANGUAGES`).
 pub(crate) const LANGUAGE_TRIGGERS: &[(&str, &str, &[&str])] = &[
+    // Датского «send» здесь нет: фраза из этой таблицы действует, только пока её язык
+    // распознаётся, а английское «send» должно действовать всегда.
+    ("uk", "send", &["надішли", "відправ"]),
+    ("de", "send", &["senden", "abschicken", "schick ab"]),
+    ("es", "send", &["envía", "enviar"]),
+    ("fr", "send", &["envoie", "envoyer"]),
+    ("it", "send", &["invia", "inviare"]),
+    ("pt", "send", &["envia", "envie", "enviar"]),
+    ("nl", "send", &["verstuur", "verzenden"]),
+    ("pl", "send", &["wyślij"]),
+    ("cs", "send", &["odešli", "odeslat"]),
+    ("sk", "send", &["odošli", "odoslať"]),
+    ("sl", "send", &["pošlji"]),
+    ("hr", "send", &["pošalji"]),
+    ("bg", "send", &["изпрати"]),
+    ("hu", "send", &["küldd el", "küldés"]),
+    ("ro", "send", &["trimite"]),
+    ("sv", "send", &["skicka"]),
+    ("da", "send", &["send besked", "afsend"]),
+    ("fi", "send", &["lähetä"]),
+    ("et", "send", &["saada"]),
+    ("lv", "send", &["nosūti", "sūti"]),
+    ("lt", "send", &["išsiųsk", "siųsk"]),
+    ("el", "send", &["στείλε", "αποστολή"]),
+    ("mt", "send", &["ibgħat"]),
+    ("zh", "send", &["发送"]),
+    ("yue", "send", &["發送", "傳送"]),
+    ("ja", "send", &["送信", "送信して"]),
+    ("ko", "send", &["보내", "보내 줘", "전송"]),
     ("uk", "listen", &["слухай", "послухай"]),
     ("de", "listen", &["hör zu", "zuhören"]),
     ("es", "listen", &["escucha"]),
@@ -826,6 +856,9 @@ pub enum IntentKind {
     Index,
     /// Музыка в Неморе (nemora.rs, docs/nemora.md); что именно — `Intent::music`.
     Music,
+    /// «Отправь» — Enter: в диктовке («… ривер отправь») она заканчивается и сообщение
+    /// уходит, вне диктовки — просто Enter. Цели нет.
+    Send,
 }
 
 /// Что делает команда Неморы. Первые четыре ищут названное после ключевой фразы,
@@ -1310,6 +1343,22 @@ impl Grammar {
                     &["индекс", "index"],
                     "",
                 ),
+                intent(
+                    "send",
+                    IntentKind::Send,
+                    "отправить сообщение (Enter)",
+                    &[
+                        "отправь",
+                        "отправить",
+                        "отправляй",
+                        "отошли",
+                        "отправь сообщение",
+                        "send",
+                        "send it",
+                        "send message",
+                    ],
+                    "",
+                ),
             ]
             .into_iter()
             .chain(music_defaults())
@@ -1699,12 +1748,19 @@ impl Grammar {
         })
     }
 
+    /// Вся фраза — «отправь» (`IntentKind::Send`). «Отправь маме привет» — нет: нажать Enter
+    /// вместо непонятой просьбы хуже, чем ответить «нет такой команды».
+    pub fn is_send(&self, text: &str) -> bool {
+        self.match_trigger(text)
+            .is_some_and(|matched| matched.intent.kind == IntentKind::Send && matched.payload.is_empty())
+    }
+
     /// Фраза — только ключевое слово без цели («папка», «загугли», «поиск ютуб»,
     /// «открой»): Engine должен дослушать продолжение, а не выполнять обрубок.
     pub fn is_incomplete(&self, text: &str) -> bool {
         self.match_trigger(text).is_some_and(|matched| {
-            // «слушай», «индекс», «что играет» — команды целиком, без цели
-            let whole = matches!(matched.intent.kind, IntentKind::Listen | IntentKind::Index)
+            // «слушай», «индекс», «отправь», «что играет» — команды целиком, без цели
+            let whole = matches!(matched.intent.kind, IntentKind::Listen | IntentKind::Index | IntentKind::Send)
                 || (matched.intent.kind == IntentKind::Music && !matched.intent.music.needs_target());
             (matched.payload.is_empty() && !whole)
                 // «найди отчёт формат» + пауза — формат скажут следом.
@@ -2454,6 +2510,26 @@ mod tests {
     }
 
     #[test]
+    fn version_twenty_migration_adds_send() {
+        let path = temporary_path("v20-send");
+        let mut legacy = Grammar::defaults();
+        legacy.version = 20;
+        legacy.intents.retain(|intent| intent.id != "send");
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let (migrated, _) = Grammar::load_or_migrate(&path, &mut Vec::new());
+        assert!(migrated.intents.iter().any(|intent| intent.id == "send" && intent.enabled));
+        assert!(migrated.validate().is_ok());
+        for phrase in ["отправь", "отправить", "отошли", "отправь сообщение", "send", "send it"] {
+            assert!(migrated.is_send(phrase), "{phrase}");
+            assert!(!migrated.is_incomplete(phrase), "{phrase}");
+        }
+        for phrase in ["отправь маме привет", "отправь файл", "открой", "отмена", "send the report to anna"] {
+            assert!(!migrated.is_send(phrase), "{phrase}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn version_fourteen_migration_adds_index() {
         let path = temporary_path("v14-index");
         let mut legacy = Grammar::defaults();
@@ -2557,7 +2633,7 @@ mod tests {
 
     #[test]
     fn existing_json_uses_defaults_for_missing_fields_and_empty_wake_list() {
-        assert_eq!(Grammar::defaults().version, 20);
+        assert_eq!(Grammar::defaults().version, 21);
         assert_eq!(
             serde_json::from_str::<Grammar>(r#"{"intents":[]}"#)
                 .unwrap()

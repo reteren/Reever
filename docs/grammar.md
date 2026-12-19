@@ -26,6 +26,8 @@
 Команды Неморы — `kind: Music` с полем `music` (что сделать: `song`, `artist`, `album`,
 `playlist`, `play`, `pause`, `smart_shuffle`, `shuffle`, `shuffle_off`, `like`, `now_playing`);
 сравниваются и показываются, только пока Немора установлена — см. [nemora.md](nemora.md).
+`kind: Send` («отправь») — команда целиком, без цели: Enter, а в диктовке — её конец и Enter
+(см. [dictation.md](dictation.md)).
 Файл — `grammar.json` в каталоге пользовательских конфигов (как `actions.json`; в dev —
 `src-tauri/resources/grammar.json`, его **не создавать в репозитории вручную** — бандлить не
 нужно, дефолты в коде). `""` в `triggers` = «без ключевого слова», допустимо только у Launch.

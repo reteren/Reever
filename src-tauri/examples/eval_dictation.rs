@@ -480,6 +480,7 @@ fn end_reason_name(reason: DictationEndReason) -> &'static str {
         DictationEndReason::Command => "Command",
         DictationEndReason::Error => "Error",
         DictationEndReason::Cancelled => "Cancelled",
+        DictationEndReason::Sent => "Sent",
     }
 }
 

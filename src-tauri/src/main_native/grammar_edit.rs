@@ -57,6 +57,7 @@ fn kind_icon(k: IntentKind) -> &'static str {
         IntentKind::Listen => "wave",
         IntentKind::Index => "lens",
         IntentKind::Music => "play",
+        IntentKind::Send => "play",
     }
 }
 
@@ -74,6 +75,7 @@ fn minimum_triggers(k: IntentKind) -> usize {
         | IntentKind::FindFile
         | IntentKind::Listen
         | IntentKind::Index
+        | IntentKind::Send
         | IntentKind::Music => 1,
         _ => 0,
     }
