@@ -68,6 +68,15 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+; Reever: установлена другая версия (обновление или откат). Тогда вместо выбора «удалить
+; перед установкой» — своя страница обновления, папка не спрашивается, а старая версия
+; тихо удаляет свои файлы в начале установки (ReeverRemoveOld). Автообновление программы
+; (/UPDATE, update.rs) идёт прежним путём шаблона.
+Var ReeverUpgrade
+Var ReeverOldVersion
+; 1 — страницы языков интерфейса и моделей пропускаются: обновление без галочки «изменить».
+Var ReeverKeepPacks
+Var ReeverChangeBox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -156,7 +165,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 ; Installer pages, must be ordered as they appear
 ; 1. Welcome Page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Reever: при обновлении первой идёт страница обновления.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ReeverSkipIfUpgrade
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ReeverDarkPage
 !insertmacro MUI_PAGE_WELCOME
 
@@ -213,6 +223,9 @@ Function PageReinstall
   ; Compare this installar version with the existing installation
   ; and modify the messages presented to the user accordingly
   compare_version:
+  ; Reever: с WiX-установкой — прежний путь шаблона (страница и удаление через msiexec).
+  ${IfThen} $WixMode = 1 ${|} StrCpy $ReeverUpgrade 0 ${|}
+  ${IfThen} $WixMode = 1 ${|} StrCpy $ReeverKeepPacks 0 ${|}
   StrCpy $R4 "$(older)"
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
@@ -228,6 +241,12 @@ Function PageReinstall
   ${Else}
     ${VersionCompare} "${VERSION}" $R0 $R0
     ${IfThen} $R0 = 2 ${|} StrCpy $R0 -1 ${|}
+  ${EndIf}
+  ; Reever: обновление и откат — страница обновления вместо выбора «удалить сначала».
+  ${If} $ReeverUpgrade = 1
+    ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+    Call ReeverUpdatePage
+    Return
   ${EndIf}
   ; Reinstalling the same version
   ${If} $R0 = 0
@@ -307,6 +326,17 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
+  ; Reever: со страницы обновления — только галочка «изменить языки и модели»; старую
+  ; версию удалит секция установки.
+  ${If} $ReeverUpgrade = 1
+    ${NSD_GetState} $ReeverChangeBox $0
+    ${If} $0 = ${BST_CHECKED}
+      StrCpy $ReeverKeepPacks 0
+    ${Else}
+      StrCpy $ReeverKeepPacks 1
+    ${EndIf}
+    Return
+  ${EndIf}
   ${NSD_GetState} $R2 $R1
 
   ; If migrating from Wix, always uninstall
@@ -389,7 +419,8 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Reever: при обновлении папка уже выбрана.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ReeverSkipIfUpgrade
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ReeverDarkPage
 !insertmacro MUI_PAGE_DIRECTORY
 
@@ -423,7 +454,7 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW ReeverDarkPage
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ReeverFinishShow
 !insertmacro MUI_PAGE_FINISH
 
 Function RunMainBinary
@@ -583,6 +614,8 @@ Function .onInit
     Call RestorePreviousInstallLocation
   ${EndIf}
 
+  Call ReeverDetectUpgrade
+
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
@@ -610,6 +643,14 @@ Section EarlyChecks
 SectionEnd
 
 Section Install
+  ; Reever: обновление — Reever закрывается без вопроса (об этом сказала страница
+  ; обновления), затем старая версия удаляет свои файлы.
+  ${If} $ReeverUpgrade = 1
+    !insertmacro ReeverKillProcess "${MAINBINARYNAME}.exe"
+    ${IfThen} $R0 = 0 ${|} Sleep 500 ${|}
+    Call ReeverRemoveOld
+  ${EndIf}
+
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -713,7 +754,9 @@ Section Install
   !endif
 
   ; Auto close this page for passive mode
+  ; Reever: и при обновлении — журнал установки там никто не читает, сразу к «Готово».
   ${If} $PassiveMode = 1
+  ${OrIf} $ReeverUpgrade = 1
     SetAutoClose true
   ${EndIf}
 SectionEnd
@@ -892,6 +935,118 @@ FunctionEnd
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
 FunctionEnd
+Function ReeverSkipIfUpgrade
+  ${If} $PassiveMode = 1
+  ${OrIf} $ReeverUpgrade = 1
+    Abort
+  ${EndIf}
+FunctionEnd
+
+; Reever: установлен Reever другой версии (или версия неизвестна) — это обновление или откат.
+; Та же версия — прежняя страница «добавить / переустановить или удалить».
+Function ReeverDetectUpgrade
+  StrCpy $ReeverUpgrade 0
+  StrCpy $ReeverKeepPacks 0
+  ${If} $UpdateMode = 1
+    Return
+  ${EndIf}
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} $0 == ""
+    Return
+  ${EndIf}
+  ReadRegStr $ReeverOldVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} $ReeverOldVersion != ""
+    ${VersionCompare} "${VERSION}" "$ReeverOldVersion" $0
+    ${If} $0 = 0
+      Return
+    ${EndIf}
+  ${EndIf}
+  StrCpy $ReeverUpgrade 1
+  StrCpy $ReeverKeepPacks 1
+FunctionEnd
+
+; Reever: страница обновления — версии в шапке, что сохранится, и галочка, открывающая
+; страницы языков интерфейса и моделей. Без галочки кнопка сразу «Установить».
+Function ReeverUpdatePage
+  ${If} $ReeverOldVersion == ""
+    StrCpy $0 "${VERSION}"
+  ${Else}
+    StrCpy $0 "$ReeverOldVersion → ${VERSION}"
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "$(reeverUpdateTitle)" "$0"
+  nsDialogs::Create 1018
+  Pop $1
+  ${If} $1 == error
+    Abort
+  ${EndIf}
+  ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
+  ${NSD_CreateLabel} 0 0 100% 30u "$(reeverUpdateText)"
+  Pop $0
+  ${NSD_CreateCheckbox} 0 34u 100% 10u "$(reeverUpdateChange)"
+  Pop $ReeverChangeBox
+  ${If} $ReeverKeepPacks <> 1
+    ${NSD_Check} $ReeverChangeBox
+  ${EndIf}
+  ${NSD_OnClick} $ReeverChangeBox ReeverChangeToggled
+  Push $1
+  Call ReeverDarkDialog
+  ; Страница первая: возвращаться некуда.
+  GetDlgItem $0 $HWNDPARENT 3
+  EnableWindow $0 0
+  Call ReeverUpdateButton
+  nsDialogs::Show
+FunctionEnd
+
+Function ReeverChangeToggled
+  Pop $0
+  Call ReeverUpdateButton
+FunctionEnd
+
+; «Установить», если дальше сразу установка, и «Далее», если ещё страницы языков и моделей.
+Function ReeverUpdateButton
+  Push $0
+  Push $1
+  GetDlgItem $0 $HWNDPARENT 1
+  ${NSD_GetState} $ReeverChangeBox $1
+  ${If} $1 = ${BST_CHECKED}
+    SendMessage $0 ${WM_SETTEXT} 0 "STR:$(^NextBtn)"
+  ${Else}
+    SendMessage $0 ${WM_SETTEXT} 0 "STR:$(^InstallBtn)"
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Reever: старая версия удаляет свои файлы сама — её деинсталлятор знает свой список, —
+; тихо и как при обновлении (/UPDATE): ярлыки, закрепление на панели задач, автозапуск,
+; настройки и модели остаются. Не вышло — новые файлы просто лягут поверх.
+Function ReeverRemoveOld
+  Push $0
+  Push $1
+  Push $4
+  ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
+  ${IfThen} $4 == "" ${|} ReadRegStr $4 SHCTX "${REEVER_LEGACY_PRODUCTKEY}" "" ${|}
+  ReadRegStr $1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} $4 != ""
+  ${AndIf} $1 != ""
+    ClearErrors
+    ExecWait '$1 /UPDATE /S _?=$4' $0
+  ${EndIf}
+  Pop $4
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Reever: при обновлении ярлык на рабочем столе не создаётся заново: какой был, такой и
+; остаётся, а удалённый пользователем не возвращается.
+Function ReeverFinishShow
+  ${If} $ReeverUpgrade = 1
+    SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+  ${EndIf}
+  Call ReeverDarkPage
+FunctionEnd
+
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
 FunctionEnd

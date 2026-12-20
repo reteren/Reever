@@ -257,6 +257,7 @@ FunctionEnd
   Function ReeverUiShow
     ${If} $PassiveMode = 1
     ${OrIf} $UpdateMode = 1
+    ${OrIf} $ReeverKeepPacks = 1
       Abort
     ${EndIf}
     ${If} $ReeverUiChosen == ""
@@ -355,6 +356,7 @@ FunctionEnd
   Function ReeverModelsShow
     ${If} $PassiveMode = 1
     ${OrIf} $UpdateMode = 1
+    ${OrIf} $ReeverKeepPacks = 1
       Abort
     ${EndIf}
     Call ReeverResolveRoot
