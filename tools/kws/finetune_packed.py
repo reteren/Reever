@@ -3,14 +3,15 @@
 Начало — веса, которые пишет `OUT=start.bin wake_pack_probe`. Прежний корпус не нужен: он
 остаётся в весах, а чтобы не забылся, исходная сеть работает учителем. Кадр, где учитель
 согласен с разметкой (или разметки нет), держит ответ учителя; где ошибается — учит
-разметка. Так новые отрицательные примеры (MUSAN) исправляют ошибки и не трогают остальное.
+разметка. Так новые отрицательные примеры (живой разговор RuDevices, шум и музыка MUSAN)
+исправляют ошибки и не трогают остальное.
 
 Форма сети и счёт в программе не меняются. Блоки, которых у первых двух сетей не было
 (нулевые после упаковки), получают сдвиг по времени и нулевую pointwise-свёртку: ответ
 сети прежний, но обучению есть куда расти.
 
-Данные: --wake (clips.jsonl от gen_zonos.py и globe_river.py), data/fleurs, musan_cache.py,
---confusable (clips.jsonl созвучных слов). Дикторы и файлы делятся на обучение и проверку
+Данные: --wake (clips.jsonl от gen_zonos.py и globe_river.py), data/fleurs, rudevices.py,
+musan_cache.py, --confusable (clips.jsonl созвучных слов). Дикторы и файлы делятся на обучение и проверку
 по имени. После обрыва — тот же запуск: продолжит с последнего сохранения.
 
     .venv\\Scripts\\python finetune_packed.py --init data/packed.bin --output data/packed-ft.bin \\
@@ -36,6 +37,7 @@ from torch import nn
 from torch.nn import functional as F
 
 import musan_cache
+import rudevices
 from train_multilang import (HOP, MELS, RATE, WIN, Augment, LogMel, globe_rows, level, load_fleurs, read_wav_i16,
                              resample)
 
@@ -140,6 +142,7 @@ class Data:
                     pool = self.confusable_test if held_out("globe:" + item["speaker"]) else self.confusable
                     pool.append(read_wav_i16(path.parent / item["file"]))
         self.speech, self.speech_test = load_fleurs(args.fleurs, 1000, 60, 11)
+        self.talk, self.talk_test = rudevices.load()
         self.musan = musan_cache.load()
         # Места, где сеть ошиблась (mine): заполняются по ходу обучения.
         self.hard: list[np.ndarray] = []
@@ -148,6 +151,10 @@ class Data:
         clip = rng.choice(pool)
         start = rng.randrange(0, max(1, len(clip) - samples))
         return f32(clip[start:start + samples])
+
+    def chatter(self, rng: random.Random) -> list[np.ndarray]:
+        """Живой разговор вдвое чаще чтения вслух: на нём и ошибается детектор."""
+        return self.talk if rng.random() < 0.67 else self.speech
 
     def background(self, rng: random.Random) -> np.ndarray:
         """Шум или музыка на весь пример: короткие звуки повторяются."""
@@ -165,7 +172,7 @@ class Data:
             before = np.zeros(lead, np.float32)
             if rng.random() < 0.4:
                 gap = int(rng.uniform(0.05, 0.6) * RATE)
-                talk = level(self.piece(rng, self.speech, max(1, lead - gap)))[:max(0, lead - gap)]
+                talk = level(self.piece(rng, self.chatter(rng), max(1, lead - gap)))[:max(0, lead - gap)]
                 before[:len(talk)] = talk
             audio = np.concatenate([before, clip])
         else:
@@ -179,8 +186,16 @@ class Data:
         if self.confusable and pick < 0.45:
             clip = level(resample(f32(rng.choice(self.confusable)), rng.uniform(0.9, 1.1)))
             return np.concatenate([np.zeros(int(rng.uniform(0.1, 1.2) * RATE), np.float32), clip])
-        if pick < 0.7:
-            return level(self.piece(rng, self.speech, TOTAL))
+        if pick < 0.8:
+            # Реплики короткие: несколько подряд, с паузами, как в разговоре.
+            parts, length = [], 0
+            while length < TOTAL:
+                clip = level(self.piece(rng, self.chatter(rng), TOTAL))
+                parts += [clip, np.zeros(int(rng.uniform(0.0, 0.5) * RATE), np.float32)]
+                length += len(clip) + len(parts[-1])
+            audio = np.concatenate(parts)
+            start = rng.randrange(0, len(audio) - TOTAL + 1)
+            return audio[start:start + TOTAL]
         return level(self.piece(rng, self.musan[rng.choices(musan_cache.KINDS, (4, 4, 2))[0]], TOTAL))
 
     def example(self, rng: random.Random, positive: bool) -> tuple[np.ndarray, int, int]:
@@ -289,7 +304,10 @@ def evaluate(model: PackedTcn, mel: LogMel, data: Data, device: torch.device) ->
         wrong = sum(bool(fires(score(model, mel, np.concatenate([np.zeros(RATE, "<i2"), c, np.zeros(RATE, "<i2")]), device)))
                     for c in data.confusable_test)
         report["созвучные, ложных"] = f"{wrong}/{len(data.confusable_test)}"
-    for name, clips in (("речь FLEURS", data.speech_test), *((f"MUSAN {k}", v) for k, v in tests.items())):
+    # Короткие реплики — одним потоком: детектор слышит разговор, а не отдельные файлы.
+    talk = [np.concatenate([x for c in data.talk_test[i:i + 50] for x in (c, np.zeros(RATE // 2, "<i2"))])
+            for i in range(0, len(data.talk_test), 50)]
+    for name, clips in (("разговор RuDevices", talk), ("речь FLEURS", data.speech_test), *((f"MUSAN {k}", v) for k, v in tests.items())):
         hours = sum(map(len, clips)) / RATE / 3600
         report[name + ", ложных"] = f"{sum(len(fires(score(model, mel, c, device))) for c in clips)} за {hours:.1f} ч"
     model.train()
@@ -301,7 +319,7 @@ def mine(model: PackedTcn, mel: LogMel, data: Data, device: torch.device, low: f
     Речь MUSAN без расшифровки: в ней может прозвучать настоящее «river», её не берём."""
     model.eval()
     hard = []
-    for clips in (data.musan["noise"], data.musan["music"], data.speech, data.confusable):
+    for clips in (data.musan["noise"], data.musan["music"], data.speech, data.talk, data.confusable):
         for clip in clips:
             first, last = score(model, mel, clip, device)[0], -1000
             for frame in np.flatnonzero(first >= low):
