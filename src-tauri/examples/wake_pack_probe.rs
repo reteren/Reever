@@ -4,7 +4,8 @@
 //!     wake_pack_probe <wav или папка> [<wav или папка> ...]
 //!
 //! `MAIN=<файл>` — другие первые веса (например, личная подстройка), `OUT=<файл>` — записать
-//! сложенную сеть (RKW3): с неё начинается дообучение. `GAIN_DB=-20` — сделать звук тише.
+//! сложенную сеть (RKW3): с неё начинается дообучение. `NEW=<файл>` — вместо сложенной взять
+//! дообученную. `GAIN_DB=-20` — сделать звук тише.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -74,7 +75,11 @@ fn main() -> anyhow::Result<()> {
         std::fs::write(&out, packed.to_bytes())?;
         println!("written {out}");
     }
-    let mut one = AcousticWakeSpotter::from_model(packed);
+    let fresh = std::env::var("NEW").ok();
+    let mut one = AcousticWakeSpotter::from_model(match &fresh {
+        Some(path) => TcnModel::load(Path::new(path))?,
+        None => packed,
+    });
     one.set_verify_threshold(ENSEMBLE_VERIFY_THRESHOLD);
 
     let mut files = Vec::new();

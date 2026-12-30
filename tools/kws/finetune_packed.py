@@ -273,6 +273,12 @@ def fires(scores: np.ndarray) -> list[int]:
     return out
 
 
+def streams(clips: list[np.ndarray], count: int = 50) -> list[np.ndarray]:
+    """Короткие реплики — потоком с паузами: детектор слышит разговор, а не отдельные файлы."""
+    gap = np.zeros(RATE // 2, "<i2")
+    return [np.concatenate([x for c in clips[i:i + count] for x in (c, gap)]) for i in range(0, len(clips), count)]
+
+
 def mix(clip: np.ndarray, noise: np.ndarray, snr: float) -> np.ndarray:
     a, b = f32(clip), f32(np.resize(noise, len(clip)))
     loud = lambda x: float(np.sqrt(np.mean(x * x))) + 1e-6
@@ -304,10 +310,7 @@ def evaluate(model: PackedTcn, mel: LogMel, data: Data, device: torch.device) ->
         wrong = sum(bool(fires(score(model, mel, np.concatenate([np.zeros(RATE, "<i2"), c, np.zeros(RATE, "<i2")]), device)))
                     for c in data.confusable_test)
         report["созвучные, ложных"] = f"{wrong}/{len(data.confusable_test)}"
-    # Короткие реплики — одним потоком: детектор слышит разговор, а не отдельные файлы.
-    talk = [np.concatenate([x for c in data.talk_test[i:i + 50] for x in (c, np.zeros(RATE // 2, "<i2"))])
-            for i in range(0, len(data.talk_test), 50)]
-    for name, clips in (("разговор RuDevices", talk), ("речь FLEURS", data.speech_test), *((f"MUSAN {k}", v) for k, v in tests.items())):
+    for name, clips in (("разговор RuDevices", streams(data.talk_test)), ("речь FLEURS", data.speech_test), *((f"MUSAN {k}", v) for k, v in tests.items())):
         hours = sum(map(len, clips)) / RATE / 3600
         report[name + ", ложных"] = f"{sum(len(fires(score(model, mel, c, device))) for c in clips)} за {hours:.1f} ч"
     model.train()
@@ -319,7 +322,7 @@ def mine(model: PackedTcn, mel: LogMel, data: Data, device: torch.device, low: f
     Речь MUSAN без расшифровки: в ней может прозвучать настоящее «river», её не берём."""
     model.eval()
     hard = []
-    for clips in (data.musan["noise"], data.musan["music"], data.speech, data.talk, data.confusable):
+    for clips in (data.musan["noise"], data.musan["music"], data.speech, streams(data.talk), data.confusable):
         for clip in clips:
             first, last = score(model, mel, clip, device)[0], -1000
             for frame in np.flatnonzero(first >= low):
