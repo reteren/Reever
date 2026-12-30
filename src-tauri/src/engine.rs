@@ -77,6 +77,9 @@ pub enum EngineEvent {
     WakeHeard,
     /// Фоновый детектор услышал wake-слово прямо по ходу речи (сигнал «услышал»).
     WakeSpotted,
+    /// Ленивый режим: похоже на wake-слово, но детектор его отверг («нет паузы перед словом»).
+    /// Сигнала нет — решит основная модель, и если она выгружена, её пора загрузить.
+    WakeDoubted,
     /// Большая модель расслышала фразу после `WakeSpotted`, но wake-слова в ней нет.
     WakeRejected,
     /// Промежуточный текст текущей фразы — для `reever://partial`.
@@ -422,6 +425,9 @@ pub struct Engine<T: Transcriber, V: VoiceDetector> {
     /// конец чужой речи). Сам по себе он ничего не запускает — это повод сразу спросить
     /// основную модель, а не ждать конца фразы (`try_open_dictation`).
     spot_hint: Option<usize>,
+    /// Такой кандидат в ленивом режиме ждёт подтверждения VAD, что это речь: сэмплов с него.
+    /// Ради шума модели не грузим.
+    doubt_pending: Option<usize>,
     /// Речь ли по VAD в последних кусках простоя: (сэмплов, речь); всего не больше
     /// `SPOT_VAD_WINDOW_MS`.
     vad_history: std::collections::VecDeque<(usize, bool)>,
@@ -530,6 +536,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             spot_at_start: false,
             spot_pending: None,
             spot_hint: None,
+            doubt_pending: None,
             vad_history: std::collections::VecDeque::new(),
             english_primary: false,
             trace: std::env::var_os("REEVER_TRACE").is_some(),
@@ -645,6 +652,11 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         matches!(self.mode, Mode::Idle) && self.idle_speech_age.is_none()
     }
 
+    /// Простой: ни команды, ни диктовки, ни вопроса.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.mode, Mode::Idle)
+    }
+
     /// Прогон моделей на полсекунде тихого шума. После долгой тишины Windows вытесняет
     /// память моделей (сотни МБ) на диск, и первая команда тормозила: звук копился в
     /// очереди и терялся — «разогрев» на первых командах. Результат не используется.
@@ -686,8 +698,9 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
                     .map_or(true, |age| age <= samples(SPOT_WINDOW_MS));
                 let fired = spotter.feed(pcm);
                 let note = spotter.take_note();
-                if spotter.take_hint() && !fired && !self.strict_spotted_wake {
+                if spotter.take_hint() && !fired {
                     self.spot_hint = Some(0);
+                    self.doubt_pending = self.strict_spotted_wake.then_some(0);
                     // Первая проверка — сразу: «ривер» уже сказано.
                     self.idle_partial_elapsed = samples(LIVE_PARTIAL_MS);
                     self.open_ruled_out = false;
@@ -841,13 +854,12 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             let Some((n, _)) = self.vad_history.pop_front() else { break };
             total -= n;
         }
-        let Some((age, at_start, _)) = self.spot_pending.as_mut() else {
+        if self.spot_pending.is_none() && self.doubt_pending.is_none() {
             return;
-        };
-        *age += count;
-        let (age, at_start) = (*age, *at_start);
+        }
         if !matches!(self.mode, Mode::Idle) {
             self.spot_pending = None;
+            self.doubt_pending = None;
             return;
         }
         let speech_samples: usize = self
@@ -858,6 +870,20 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
             .sum();
         let speech_ms = speech_samples * 1000 / SAMPLE_RATE as usize;
         let accepted = speech_samples >= samples(SPOT_VAD_MIN_MS);
+        if let Some(age) = self.doubt_pending.as_mut() {
+            *age += count;
+            if accepted {
+                out.push(EngineEvent::WakeDoubted);
+            }
+            if accepted || *age >= samples(SPOT_VAD_WAIT_MS) {
+                self.doubt_pending = None;
+            }
+        }
+        let Some((age, at_start, _)) = self.spot_pending.as_mut() else {
+            return;
+        };
+        *age += count;
+        let (age, at_start) = (*age, *at_start);
         if !accepted && age < samples(SPOT_VAD_WAIT_MS) {
             return;
         }
@@ -953,6 +979,7 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         self.spot_age = None;
         self.spot_pending = None;
         self.spot_hint = None;
+        self.doubt_pending = None;
         self.held_wake = None;
         self.wake_clip = None;
         self.idle_speech_age = None;
@@ -2056,7 +2083,10 @@ impl<T: Transcriber, V: VoiceDetector> Engine<T, V> {
         // через 10–20 с, и маскот за это время успевал уйти.
         let mut notes = Vec::new();
         let mut before_wake = 0;
-        let raw = if idle && self.strict_spotted_wake {
+        // Отвергнутый детектором кандидат (`spot_hint`) и здесь проверяется как без ленивой
+        // загрузки: по тексту с начала фразы или с места, где слышно «ривер».
+        let doubted = self.spot_age.is_none() && self.spot_hint.is_some();
+        let raw = if idle && self.strict_spotted_wake && !doubted {
             let audio_len = self.segmenter.current_audio().len();
             if !self.spot_age.is_some_and(|age| age <= audio_len + samples(SPOT_GRACE_MS)) {
                 return false;
@@ -4399,7 +4429,11 @@ mod tests {
 
     /// Модель для тестов: каждое слово — участок звука своей амплитуды. Слышит ровно то, что
     /// ей дали, с таймингом слов, — обрезка и границы кусков видны в тексте.
-    struct WordsAsr(Rc<Cell<usize>>);
+    /// Выгружена (`loaded`) — отвечает пустым текстом, как модели в ленивом режиме.
+    struct WordsAsr {
+        calls: Rc<Cell<usize>>,
+        loaded: Rc<Cell<bool>>,
+    }
 
     const WORDS: [&str; 14] = [
         "ривер", "напиши", "ну", "вот", "купи", "хлеб", "стоп", "отправь", "потом", "молоко",
@@ -4416,7 +4450,10 @@ mod tests {
         }
 
         fn transcribe_timed(&mut self, pcm: &[i16]) -> anyhow::Result<Timed> {
-            self.0.set(self.0.get() + 1);
+            if !self.loaded.get() {
+                return Ok(Timed::default());
+            }
+            self.calls.set(self.calls.get() + 1);
             let mut words: Vec<crate::speech::TimedWord> = Vec::new();
             let mut start = 0;
             while start < pcm.len() {
@@ -4464,6 +4501,7 @@ mod tests {
     struct Scene {
         engine: Engine<WordsAsr, MockVoiceDetector>,
         calls: Rc<Cell<usize>>,
+        loaded: Rc<Cell<bool>>,
         clock: usize,
         events: Vec<(usize, EngineEvent)>,
     }
@@ -4481,10 +4519,12 @@ mod tests {
                 signal_mute_ms: 0,
                 ..EngineConfig::default()
             };
-            let mut engine = Engine::new(cfg, WordsAsr(calls.clone()), MockVoiceDetector::new().0);
+            let loaded = Rc::new(Cell::new(true));
+            let asr = WordsAsr { calls: calls.clone(), loaded: loaded.clone() };
+            let mut engine = Engine::new(cfg, asr, MockVoiceDetector::new().0);
             engine.set_grammar(Grammar::defaults());
             engine.set_wake_spotter(Some(Box::new(WordSpotter { accept, heard: 0, hint: false })));
-            let mut scene = Self { engine, calls, clock: 0, events: Vec::new() };
+            let mut scene = Self { engine, calls, loaded, clock: 0, events: Vec::new() };
             scene.silence(500);
             scene
         }
@@ -4528,20 +4568,21 @@ mod tests {
     #[test]
     fn bare_dictation_command_opens_without_waiting_for_the_end_of_the_phrase() {
         // Принят детектор или отверг («нет паузы перед словом») — диктовка открывается сразу.
-        for accept in [true, false] {
+        for (accept, lazy) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut scene = Scene::new(accept);
+            scene.engine.set_strict_spotted_wake(lazy);
             let said = scene.say("ривер напиши");
             scene.silence(700);
             let started = scene.started();
-            assert_eq!(started.len(), 1, "{accept}: {:?}", scene.events);
-            assert!(started[0] <= said + 200, "{accept}: {started:?}, said {said}");
+            assert_eq!(started.len(), 1, "{accept} {lazy}: {:?}", scene.events);
+            assert!(started[0] <= said + 200, "{accept} {lazy}: {started:?}, said {said}");
             // И сигнал есть в обоих случаях, раньше диктовки.
             let signal = scene.at(|e| matches!(e, EngineEvent::WakeSpotted));
-            assert_eq!(signal.len(), 1, "{accept}: {:?}", scene.events);
+            assert_eq!(signal.len(), 1, "{accept} {lazy}: {:?}", scene.events);
             assert!(signal[0] < started[0]);
             scene.say("купи хлеб");
             scene.silence(1_000);
-            assert_eq!(scene.typed(), ["купи хлеб"], "{accept}");
+            assert_eq!(scene.typed(), ["купи хлеб"], "{accept} {lazy}");
         }
     }
 
@@ -4562,6 +4603,72 @@ mod tests {
         scene.silence(1_000);
         assert_eq!(scene.started().len(), 1, "{:?}", scene.events);
         assert!(scene.typed().is_empty());
+    }
+
+    /// Ленивый режим, модели выгружены, детектор сомневается: сказанное, пока модели грузятся,
+    /// проигрывается заново, как в recognizer.rs. Возвращает события до загрузки и после.
+    fn doubted_while_unloaded(words: &str) -> (Vec<EngineEvent>, Scene) {
+        let mut scene = Scene::new(false);
+        scene.engine.set_strict_spotted_wake(true);
+        scene.loaded.set(false);
+        let mut audio = vec![0; samples(500)];
+        for word in words.split_whitespace() {
+            audio.extend(vec![marker(word); samples(400)]);
+            audio.extend(vec![0; samples(40)]);
+        }
+        audio.extend(vec![0; samples(1_000)]);
+        scene.push(&audio);
+        let before = std::mem::take(&mut scene.events).into_iter().map(|(_, e)| e).collect();
+        scene.loaded.set(true);
+        scene.engine.reset();
+        scene.push(&audio);
+        (before, scene)
+    }
+
+    #[test]
+    fn doubted_wake_is_checked_by_the_main_model_once_it_is_loaded() {
+        let (before, scene) = doubted_while_unloaded("ривер напиши купи хлеб");
+        // До проверки — только просьба загрузить модели: ни сигнала, ни отказа.
+        let asked = before.iter().filter(|e| matches!(e, EngineEvent::WakeDoubted)).count();
+        assert_eq!(asked, 1, "{before:?}");
+        assert!(
+            before.iter().all(|e| matches!(e, EngineEvent::WakeDoubted | EngineEvent::Log(_))),
+            "{before:?}"
+        );
+        assert_eq!(scene.typed(), ["купи хлеб"], "{:?}", scene.events);
+        assert_eq!(scene.at(|e| matches!(e, EngineEvent::WakeSpotted)).len(), 1);
+
+        // Слово из разговора: модели загрузились, но человек этого не видит и не слышит.
+        let (before, scene) = doubted_while_unloaded("он сказал ривер потом");
+        assert!(before.contains(&EngineEvent::WakeDoubted), "{before:?}");
+        let quiet = |e: &EngineEvent| {
+            matches!(e, EngineEvent::WakeDoubted | EngineEvent::Log(_) | EngineEvent::State("idle"))
+        };
+        assert!(scene.events.iter().all(|(_, e)| quiet(e)), "{:?}", scene.events);
+    }
+
+    #[test]
+    fn doubted_noise_does_not_load_the_models() {
+        // Детектору похоже на «ривер», но VAD речи не слышит.
+        let mut scene = Scene::new(false);
+        scene.engine.set_strict_spotted_wake(true);
+        scene.engine.set_wake_spotter(Some(Box::new(HintingSpotter(true))));
+        scene.silence(1_000);
+        assert_eq!(scene.events, [], "{:?}", scene.events);
+    }
+
+    /// Один раз сомневается, что бы ни звучало.
+    struct HintingSpotter(bool);
+
+    impl WakeSpotter for HintingSpotter {
+        fn feed(&mut self, _pcm: &[i16]) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+        fn set_wake_words(&mut self, _wake_words: &[String]) {}
+        fn take_hint(&mut self) -> bool {
+            std::mem::take(&mut self.0)
+        }
     }
 
     #[test]

@@ -30,6 +30,12 @@ use crate::{textnorm, typing};
 /// пока модель её разбирает (колбэк при переполнении молча выбрасывает чанки).
 const AUDIO_QUEUE: usize = 512;
 const WAKE_PREROLL_SAMPLES: usize = 16_000;
+/// Звук до сомнительного «ривер» (`EngineEvent::WakeDoubted`). Секунды мало: речь перед словом
+/// обрезалась бы, и «он сказал ривер» из разговора стало бы фразой, начатой с «ривер».
+/// Три секунды — вся история громкости детектора: он рассудит так же, как в первый раз.
+const DOUBT_PREROLL_SAMPLES: usize = 3 * 16_000;
+/// Куски, которыми сомнительная фраза проигрывается в Engine, — как с микрофона.
+const REPLAY_CHUNK: usize = 320;
 const LOADING_AUDIO_LIMIT_SAMPLES: usize = 60 * 16_000;
 /// Сколько перезапуск распознавания ждёт конца идущей команды (диктовка бывает долгой).
 const RELOAD_WAIT_MAX: Duration = Duration::from_secs(60);
@@ -147,6 +153,10 @@ type LoadedModels = anyhow::Result<(AsrSet, Option<String>, Option<anyhow::Resul
 enum LoadReason {
     Wake,
     Hotkey,
+    /// Детектор сомневается, был ли это «ривер». Грузим молча: в разговоре такое бывает
+    /// десятки раз в день. Пока модели грузятся, детектор слушает дальше — принятое «ривер»
+    /// или горячая клавиша продолжают эту же загрузку обычным путём.
+    Doubt,
 }
 
 /// Поток распознавания. «Сохранить» в настройках поднимает `shared.reload`: поток
@@ -546,7 +556,8 @@ fn run_inner(app: &AppHandle, cfg: &ReeverConfig, shared: &Arc<SharedState>) -> 
         let model_ready = asr.is_loaded();
         let loading = load_rx.is_some();
         if lazy_loading && !model_ready {
-            if loading {
+            let doubting = loading && matches!(load_reason, Some(LoadReason::Doubt));
+            if loading && !doubting {
                 if append_loading_audio(&mut loading_audio, &chunk) && !loading_audio_truncated {
                     ui_log(
                         app,
@@ -556,12 +567,17 @@ fn run_inner(app: &AppHandle, cfg: &ReeverConfig, shared: &Arc<SharedState>) -> 
                 loading_audio_truncated |= loading_audio.len() >= LOADING_AUDIO_LIMIT_SAMPLES;
             } else {
                 remember_recent_audio(&mut recent_chunks, &mut recent_samples, &chunk);
+                if doubting {
+                    append_loading_audio(&mut loading_audio, &chunk);
+                }
                 let hotkey_started = worker.poll_triggers(&mut engine);
                 let calibration_started = worker.calibrating.is_some();
                 if hotkey_started || calibration_started {
-                    loading_audio_truncated |= append_loading_audio(&mut loading_audio, &chunk);
+                    loading_audio.fill(0);
+                    loading_audio.clear();
+                    loading_audio_truncated = append_loading_audio(&mut loading_audio, &chunk);
                     load_reason = Some(LoadReason::Hotkey);
-                    load_rx = Some(spawn_model_loader(cfg));
+                    load_rx.get_or_insert_with(|| spawn_model_loader(cfg));
                     last_activity = std::time::Instant::now();
                     set_asr_status(app, &status, "loading");
                     set_state(app, "loading");
@@ -573,19 +589,28 @@ fn run_inner(app: &AppHandle, cfg: &ReeverConfig, shared: &Arc<SharedState>) -> 
                     let spotted = events
                         .iter()
                         .any(|event| matches!(event, EngineEvent::WakeSpotted));
+                    let doubted = events
+                        .iter()
+                        .any(|event| matches!(event, EngineEvent::WakeDoubted));
                     for ev in events {
                         worker.handle(&mut engine, ev);
                     }
                     if spotted {
-                        loading_audio = flatten_chunks(&recent_chunks);
+                        loading_audio.fill(0);
+                        loading_audio = flatten_chunks(&recent_chunks, WAKE_PREROLL_SAMPLES);
                         clear_recent_audio(&mut recent_chunks, &mut recent_samples);
                         loading_audio_truncated = false;
                         load_reason = Some(LoadReason::Wake);
-                        load_rx = Some(spawn_model_loader(cfg));
+                        load_rx.get_or_insert_with(|| spawn_model_loader(cfg));
                         last_activity = std::time::Instant::now();
                         set_asr_status(app, &status, "loading");
                         set_state(app, "loading");
                         ui_log(app, crate::msg!("log.models.loadingNow"));
+                    } else if doubted && !doubting {
+                        loading_audio = flatten_chunks(&recent_chunks, DOUBT_PREROLL_SAMPLES);
+                        load_reason = Some(LoadReason::Doubt);
+                        load_rx = Some(spawn_model_loader(cfg));
+                        ui_log(app, "wake: not sure - loading the recognition models to check");
                     }
                     if trace && spent >= Duration::from_millis(250) {
                         ui_log(
@@ -627,8 +652,19 @@ fn run_inner(app: &AppHandle, cfg: &ReeverConfig, shared: &Arc<SharedState>) -> 
                             set_state(app, "idle");
                         }
                         let mut replay = std::mem::take(&mut loading_audio);
-                        for event in engine.push_audio(&replay) {
-                            worker.handle(&mut engine, event);
+                        if !matches!(reason, LoadReason::Doubt) {
+                            for event in engine.push_audio(&replay) {
+                                worker.handle(&mut engine, event);
+                            }
+                        } else if engine.is_idle() {
+                            // Как если бы модели были в памяти всё это время: детектор снова
+                            // засомневается, и слово проверит основная модель.
+                            engine.reset();
+                            for part in replay.chunks(REPLAY_CHUNK) {
+                                for event in engine.push_audio(part) {
+                                    worker.handle(&mut engine, event);
+                                }
+                            }
                         }
                         crate::events::set_wake_phrase(engine.wake_phrase_open());
                         replay.fill(0);
@@ -868,7 +904,7 @@ fn take_loader_event(
 fn remember_recent_audio(chunks: &mut VecDeque<Vec<i16>>, sample_count: &mut usize, chunk: &[i16]) {
     chunks.push_back(chunk.to_vec());
     *sample_count = sample_count.saturating_add(chunk.len());
-    while *sample_count > WAKE_PREROLL_SAMPLES {
+    while *sample_count > DOUBT_PREROLL_SAMPLES {
         let Some(mut oldest) = chunks.pop_front() else {
             break;
         };
@@ -877,10 +913,19 @@ fn remember_recent_audio(chunks: &mut VecDeque<Vec<i16>>, sample_count: &mut usi
     }
 }
 
-fn flatten_chunks(chunks: &VecDeque<Vec<i16>>) -> Vec<i16> {
-    let sample_count = chunks.iter().map(Vec::len).sum();
-    let mut audio = Vec::with_capacity(sample_count);
-    for chunk in chunks {
+/// Последние куски, всего не длиннее `limit` сэмплов.
+fn flatten_chunks(chunks: &VecDeque<Vec<i16>>, limit: usize) -> Vec<i16> {
+    let mut sample_count = 0;
+    let kept = chunks
+        .iter()
+        .rev()
+        .take_while(|chunk| {
+            sample_count += chunk.len();
+            sample_count <= limit
+        })
+        .count();
+    let mut audio = Vec::with_capacity(limit);
+    for chunk in chunks.iter().skip(chunks.len() - kept) {
         audio.extend_from_slice(chunk);
     }
     audio
@@ -1314,6 +1359,8 @@ impl Worker<'_> {
                 let _ = self.app.emit("reever://wake", ());
                 self.prefetch_index();
             }
+            // Загрузку моделей начинает цикл потока; человеку показывать нечего.
+            EngineEvent::WakeDoubted => {}
             EngineEvent::WakeRejected => {
                 // сигнал ложного срабатывания не должен глушить следующее настоящее «ривер»
                 self.last_spot_sound = None;
@@ -1891,8 +1938,8 @@ impl Worker<'_> {
 #[cfg(test)]
 mod audio_buffer_tests {
     use super::{
-        append_loading_audio, clear_recent_audio, remember_recent_audio,
-        LOADING_AUDIO_LIMIT_SAMPLES, WAKE_PREROLL_SAMPLES,
+        append_loading_audio, clear_recent_audio, flatten_chunks, remember_recent_audio,
+        DOUBT_PREROLL_SAMPLES, LOADING_AUDIO_LIMIT_SAMPLES, WAKE_PREROLL_SAMPLES,
     };
     use std::collections::VecDeque;
 
@@ -1900,12 +1947,18 @@ mod audio_buffer_tests {
     fn wake_preroll_is_bounded_and_loading_audio_keeps_its_start() {
         let mut recent = VecDeque::new();
         let mut recent_samples = 0;
-        remember_recent_audio(&mut recent, &mut recent_samples, &vec![1; 8_000]);
-        remember_recent_audio(&mut recent, &mut recent_samples, &vec![2; 8_000]);
-        remember_recent_audio(&mut recent, &mut recent_samples, &vec![3; 8_000]);
+        for second in 1..=4 {
+            remember_recent_audio(&mut recent, &mut recent_samples, &vec![second; 8_000]);
+            remember_recent_audio(&mut recent, &mut recent_samples, &vec![second; 8_000]);
+        }
 
-        assert!(recent_samples <= WAKE_PREROLL_SAMPLES + 8_000);
+        assert_eq!(recent_samples, DOUBT_PREROLL_SAMPLES);
         assert!(recent.iter().flatten().all(|sample| *sample != 1));
+        // Принятому «ривер» — последняя секунда, сомнительному — все три.
+        let wake = flatten_chunks(&recent, WAKE_PREROLL_SAMPLES);
+        assert_eq!(wake, vec![4; WAKE_PREROLL_SAMPLES]);
+        let doubt = flatten_chunks(&recent, DOUBT_PREROLL_SAMPLES);
+        assert_eq!((doubt.len(), doubt[0]), (DOUBT_PREROLL_SAMPLES, 2));
 
         let mut loading = Vec::new();
         assert!(!append_loading_audio(&mut loading, &[7, 8]));
