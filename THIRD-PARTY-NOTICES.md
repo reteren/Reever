@@ -37,6 +37,17 @@ Reever распространяется вместе со сторонними �
 - **Данные**: Google FLEURS, Creative Commons Attribution 4.0 International (CC BY 4.0).
 - **Источник**: https://huggingface.co/datasets/google/fleurs
 
+### Сеть детектора «ривер» для русского и английского и её банк
+
+- **Компонент**: `resources/wake/river-ru-en-one.bin` — сеть, дообученная
+  `tools/kws/finetune_packed.py`; `resources/wake/river-ru-en-one.bank` — её признаки на
+  отдельных кадрах речи (`tools/kws/make_bank_packed.py`). Самих записей в файлах нет.
+- **Данные**:
+  - Google FLEURS, CC BY 4.0: https://huggingface.co/datasets/google/fleurs
+  - SOVA Dataset, RuDevices, CC BY 4.0: https://github.com/sovaai/sova-dataset
+  - MUSAN, CC BY 4.0 (только обучение сети): https://www.openslr.org/17
+  - GLOBE, CC0 (только обучение сети): https://huggingface.co/datasets/MushanW/GLOBE
+
 ## Модели, которые скачивает установщик
 
 Эти модели в установщик не входят: установщик скачивает их по галочке в
