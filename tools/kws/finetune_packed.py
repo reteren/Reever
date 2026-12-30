@@ -87,7 +87,7 @@ class PackedTcn(nn.Module):
             raise SystemExit(f"{path}: лишние веса")
         self.weights = nn.ParameterList(order)
 
-    def forward(self, feats: torch.Tensor) -> torch.Tensor:  # [N, MELS, T] -> [N, 2, T] логиты
+    def features(self, feats: torch.Tensor) -> torch.Tensor:  # [N, MELS, T] -> [N, каналы, T] перед головами
         w = self.weights
         x = F.relu(F.conv1d(feats, w[0][:, :, None], w[1]))
         for i, dilation in enumerate(self.dilations):
@@ -99,6 +99,10 @@ class PackedTcn(nn.Module):
                 mixed.append(F.conv1d(y[:, start:start + size], point[taken:taken + size * size].view(size, size, 1)))
                 start, taken = start + size, taken + size * size
             x = F.relu(x + torch.cat(mixed, 1) + point_bias[None, :, None])
+        return x
+
+    def forward(self, feats: torch.Tensor) -> torch.Tensor:  # [N, MELS, T] -> [N, 2, T] логиты
+        x, w = self.features(feats), self.weights
         return torch.stack([torch.einsum("nct,c->nt", x, w[k]) + w[k + 1] for k in (-4, -2)], 1)
 
     def wake_empty_blocks(self) -> int:
