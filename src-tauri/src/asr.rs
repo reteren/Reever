@@ -25,6 +25,13 @@ use crate::{
 const MIN_AUDIO_SAMPLES: usize = 3_200; // 0,2 секунды при 16 кГц
 const SHORT_AUDIO_SAMPLES: usize = samples(1_000);
 const SHORT_AUDIO_PAD: usize = samples(700);
+/// Фразу, где даже пик тише этого (−30 дБ), Parakeet слышит заметно хуже. Громче — усиление
+/// ничего не меняет (замер в docs/voice-pipeline.md, «Тихий микрофон»).
+const QUIET_PEAK: f32 = 0.0316;
+/// А тише этого (−60 дБ) речи нет: усиленная тишина превращается в «Yeah».
+const SILENT_PEAK: f32 = 0.001;
+/// До какого пика усиливается тихая фраза.
+const LEVELLED_PEAK: f32 = 0.8;
 
 /// sherpa-onnx 1.13.8 принимает параметры CPU arena только через `cpu:<файл>`.
 /// Файл живёт лишь до создания сессии и удаляется RAII-объектом.
@@ -88,6 +95,8 @@ pub struct AsrConfig {
 
 pub struct Asr {
     recognizer: OfflineRecognizer,
+    /// Parakeet: тихие фразы для неё усиливаются (`level_quiet`), на других моделях это не проверено.
+    nemo: bool,
     /// Последнее распознавание: (отпечаток звука, результат). Готовый кусок диктовки
     /// спрашивают у модели дважды — текст и тайминги слов (`mix_english_words`); второй
     /// раз — из памяти, а не полное распознавание заново (на длинном куске — секунды).
@@ -242,6 +251,7 @@ impl Asr {
             );
         }
 
+        let nemo = recognizer_config.model_config.model_type.as_deref().is_some_and(|kind| kind.starts_with("nemo"));
         let recognizer = OfflineRecognizer::create(&recognizer_config).with_context(|| {
             format!(
                 "sherpa-onnx failed to load the model from {}",
@@ -251,6 +261,7 @@ impl Asr {
 
         Ok(Some(Self {
             recognizer,
+            nemo,
             last: None,
         }))
     }
@@ -281,6 +292,9 @@ impl Asr {
             .iter()
             .map(|sample| f32::from(*sample) / 32_768.0)
             .collect();
+        if self.nemo {
+            level_quiet(&mut waveform);
+        }
         // Короткие сегменты дополняем тишиной: фронтенду модели нужны хотя бы
         // несколько акустических кадров, а сегментер может отдать меньше 0,2 с.
         waveform.resize(waveform.len().max(MIN_AUDIO_SAMPLES), 0.0);
@@ -301,6 +315,15 @@ impl Asr {
             .context("sherpa-onnx returned no recognition result")?;
         self.last = Some((key, result.clone()));
         Ok(Some(result))
+    }
+}
+
+/// Поднимает очень тихую фразу до обычной громкости; остальные не трогает.
+fn level_quiet(waveform: &mut [f32]) {
+    let peak = waveform.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    if (SILENT_PEAK..QUIET_PEAK).contains(&peak) {
+        let gain = LEVELLED_PEAK / peak;
+        waveform.iter_mut().for_each(|sample| *sample *= gain);
     }
 }
 
@@ -687,7 +710,7 @@ mod tests {
 
     use sherpa_onnx::Wave;
 
-    use super::{timed_words, Asr, AsrConfig, CpuProviderConfig};
+    use super::{level_quiet, timed_words, Asr, AsrConfig, CpuProviderConfig};
     use crate::speech::Transcriber;
 
     #[test]
@@ -703,6 +726,19 @@ mod tests {
 
         drop(config);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_a_quiet_phrase_is_levelled() {
+        let mut quiet = [0.0, 0.01, -0.02];
+        level_quiet(&mut quiet);
+        assert!((quiet[1] - 0.4).abs() < 1e-6 && (quiet[2] + 0.8).abs() < 1e-6);
+
+        for untouched in [[0.0, 0.05, -0.02], [0.0, 0.0005, 0.0], [0.0; 3]] {
+            let mut waveform = untouched;
+            level_quiet(&mut waveform);
+            assert_eq!(waveform, untouched);
+        }
     }
 
     #[test]
