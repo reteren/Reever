@@ -5,7 +5,7 @@
 //!
 //! `MAIN=<файл>` — другие первые веса (например, личная подстройка), `OUT=<файл>` — записать
 //! сложенную сеть (RKW3): с неё начинается дообучение. `NEW=<файл>` — вместо сложенной взять
-//! дообученную. `GAIN_DB=-20` — сделать звук тише.
+//! дообученную, `VERIFY=0.38` — её порог второй ступени. `GAIN_DB=-20` — сделать звук тише.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,7 +80,8 @@ fn main() -> anyhow::Result<()> {
         Some(path) => TcnModel::load(Path::new(path))?,
         None => packed,
     });
-    one.set_verify_threshold(ENSEMBLE_VERIFY_THRESHOLD);
+    let verify_at = std::env::var("VERIFY").ok().and_then(|v| v.parse().ok());
+    one.set_verify_threshold(verify_at.unwrap_or(ENSEMBLE_VERIFY_THRESHOLD));
 
     let mut files = Vec::new();
     for arg in std::env::args().skip(1) {

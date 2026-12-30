@@ -134,6 +134,9 @@ class Data:
         for path in args.wake:
             for row in globe_rows(path):
                 (self.wake_test if held_out(row["voice"]) else self.wake).append((row, read_wav_i16(Path(row["file"]))))
+        self.globe_share = args.globe_share
+        self.wake_globe = [x for x in self.wake if x[0]["lang"].startswith("globe")]
+        self.wake_other = [x for x in self.wake if not x[0]["lang"].startswith("globe")]
         self.confusable, self.confusable_test = [], []
         for path in args.confusable:
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -162,7 +165,10 @@ class Data:
         return np.resize(clip, TOTAL) if len(clip) else np.zeros(TOTAL, np.float32)
 
     def positive(self, rng: random.Random) -> tuple[np.ndarray, int, int]:
-        row, clip = rng.choice(self.wake)
+        # Английские «river» — середина беглой фразы: когда их больше половины, сеть чаще
+        # ошибается на пении и английской речи и хуже слышит русское слово в музыке.
+        english = self.wake_globe and (not self.wake_other or rng.random() < self.globe_share)
+        row, clip = rng.choice(self.wake_globe if english else self.wake_other)
         factor = rng.uniform(0.9, 1.1)
         clip = level(resample(f32(clip), factor))
         start, end = (int(row[k] * RATE / factor) for k in ("wake_start", "wake_end"))
@@ -357,6 +363,7 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--batch", type=int, default=192)
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--globe-share", type=float, default=0.25, help="доля живых английских «river» среди «ривер»")
     p.add_argument("--keep", type=float, default=0.5, help="вес ответа учителя: больше — меньше забывания и новизны")
     p.add_argument("--mine-every", type=int, default=1500)
     p.add_argument("--seed", type=int, default=11)
