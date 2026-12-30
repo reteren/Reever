@@ -13,14 +13,20 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
-V3 = Path(os.environ.get("LOCALAPPDATA", "")) / "com.troid.reever" / "models" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+MODELS = Path(os.environ.get("LOCALAPPDATA", "")) / "com.troid.reever" / "models"
+# Что из этого скачала программа: старый пакет int8 или свой int4.
+PACKS = [MODELS / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", MODELS / "reever-parakeet-v3-int4-accurate"]
 WAKE_RE = re.compile(r"^(river|rivers|reever|riva|rivver|ривер|ривьер|ревер|рівер|ривър)$", re.IGNORECASE)
 
 
 def recognizer() -> sherpa_onnx.OfflineRecognizer:
+    pack = next((p for p in PACKS if (p / "tokens.txt").is_file()), None)
+    if pack is None:
+        raise SystemExit(f"нет Parakeet v3 в {MODELS}: скачайте модель в программе")
+    suffix = ".int8.onnx" if (pack / "encoder.int8.onnx").is_file() else ".onnx"
     return sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=str(V3 / "encoder.int8.onnx"), decoder=str(V3 / "decoder.int8.onnx"),
-        joiner=str(V3 / "joiner.int8.onnx"), tokens=str(V3 / "tokens.txt"),
+        encoder=str(pack / f"encoder{suffix}"), decoder=str(pack / f"decoder{suffix}"),
+        joiner=str(pack / f"joiner{suffix}"), tokens=str(pack / "tokens.txt"),
         model_type="nemo_transducer", num_threads=4)
 
 
