@@ -9,7 +9,8 @@ CC0, huggingface.co/datasets/MushanW/GLOBE).
    слово не нашла — клип не берётся.
 
     .venv\\Scripts\\python globe_river.py scan
-    .venv\\Scripts\\python globe_river.py cut
+    .venv\\Scripts\\python globe_river.py cut          # все части, ~20 ГБ трафика
+    .venv\\Scripts\\python globe_river.py cut 32       # 32 части, где «river» больше всего
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ def scan() -> None:
         print(f"  {n:5d}  {accent}")
 
 
-def cut() -> None:
+def cut(limit: int | None = None) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import asr_check
     from huggingface_hub import hf_hub_download
@@ -88,7 +89,8 @@ def cut() -> None:
     manifest = log.open("a", encoding="utf-8")
     kept = missed = 0
     tmp = OUT / "shard"
-    for path, file_items in sorted(by_file.items()):
+    richest = sorted(by_file.items(), key=lambda pair: (-len(pair[1]), pair[0]))[:limit]
+    for path, file_items in sorted(richest):
         todo = [i for i in file_items if f"{path}|{i['group']}|{i['row']}" not in done]
         if not todo:
             continue
@@ -123,10 +125,11 @@ def cut() -> None:
                 manifest.write(json.dumps(record, ensure_ascii=False) + "\n")
                 done.add(key)
         manifest.flush()
+        os.fsync(manifest.fileno())
         del pf
         local.unlink(missing_ok=True)
         print(f"{path.rsplit('/', 1)[-1]}: взято {kept}, слово не найдено {missed}", flush=True)
 
 
 if __name__ == "__main__":
-    {"scan": scan, "cut": cut}[sys.argv[1]]()
+    scan() if sys.argv[1] == "scan" else cut(int(sys.argv[2]) if len(sys.argv) > 2 else None)
