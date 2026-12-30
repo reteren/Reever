@@ -126,15 +126,8 @@ fn main() -> anyhow::Result<()> {
         actions.iter().flat_map(|a| a.phrases.iter().chain(std::iter::once(&a.label)).map(|target| (target.clone(), a.id.clone()))),
     );
     let name = wake::weights_for(&["en", "ru"]);
-    let mut spotter = wake::AcousticWakeSpotter::new(&root.join("resources").join(name))?;
-    if let Some(verify) = wake::verifier_for(name) {
-        spotter = spotter.with_verifier(&root.join("resources").join(verify))?;
-    }
-    if let Some(partner) = wake::partner_for(name) {
-        spotter = spotter.with_partner(&root.join("resources").join(partner), 1.0)?;
-        spotter.set_combine(wake::Combine::Logit);
-        spotter.set_verify_threshold(wake::ENSEMBLE_VERIFY_THRESHOLD);
-    }
+    let resource = |name: &str| root.join("resources").join(name);
+    let (spotter, _) = wake::assemble(name, &resource(name), resource)?;
     engine.set_wake_spotter(Some(Box::new(spotter)));
 
     println!("{:<22} {:>9} {:>9} {:>10} {:>9} {:>11}", "сценарий", "сигнал", "диктовка", "1-е слово", "отстал", "модель/звук");

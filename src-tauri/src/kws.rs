@@ -592,6 +592,17 @@ impl TcnModel {
         Self { head_weight: weight, head_bias: bias, ..self.clone() }
     }
 
+    /// Вторая голова, если она есть.
+    pub fn check_head(&self) -> Option<(&[f32], f32)> {
+        self.check.as_ref().map(|(weight, bias)| (weight.as_slice(), *bias))
+    }
+
+    /// Та же сеть с другой второй головой.
+    pub fn with_check_head(&self, weight: Vec<f32>, bias: f32) -> Self {
+        assert_eq!(weight.len(), self.channels);
+        Self { check: Some((weight, bias)), ..self.clone() }
+    }
+
     /// Признаки перед головой на каждый кадр звука (сэмплы 16 кГц, с начала потока).
     pub fn features(&self, samples: &[f32]) -> Vec<Vec<f32>> {
         let frontend = MelFrontend::new();
@@ -636,7 +647,7 @@ impl TcnModel {
 
 /// Скалярное произведение восемью независимыми суммами: одну сумму подряд компилятор не
 /// векторизует (порядок сложения f32 менять нельзя), а на неё уходит почти всё время сети.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (a_chunks, b_chunks) = (a.chunks_exact(8), b.chunks_exact(8));
     let tail: f32 = a_chunks.remainder().iter().zip(b_chunks.remainder()).map(|(x, y)| x * y).sum();
     let mut lanes = [0.0f32; 8];

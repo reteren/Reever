@@ -743,7 +743,7 @@ fn dictation_ellipsis(s: &crate::config::Settings) -> (crate::dictation::Ellipsi
     }
 }
 
-/// Фоновый детектор wake-слова: акустическая сеть RKW2 (wake.rs, docs/voice-pipeline.md).
+/// Фоновый детектор wake-слова: акустическая сеть (wake.rs, docs/voice-pipeline.md).
 /// Весов нет или выключен — не фатально: «ривер» ловит только большая модель.
 fn enable_wake_spotter<T, V>(app: &AppHandle, cfg: &ReeverConfig, engine: &mut Engine<T, V>)
 where
@@ -756,65 +756,23 @@ where
     }
     let (name, mut weights) = spotter_weights(app, cfg);
     // Подстройка под голос (voice_adapt.rs) — вместо общих весов, если сделана для них.
-    let personal = app.path().app_config_dir().ok().and_then(|dir| {
-        let base = std::fs::read(&weights).ok()?;
-        crate::wake::personal_for(&dir, name, &base)
-    });
-    if let Some((path, _)) = &personal {
-        weights = path.clone();
-    }
-    // Вторая ступень проверяет кандидатов первой — если её веса есть.
-    let verifier = crate::wake::verifier_for(name)
-        .map(|verify| (verify, crate::config::resource(app, verify)))
-        .filter(|(_, path)| path.is_file());
-    // Связка: вторая сеть слушает вместе с первой (wake::partner_for) — если её веса есть.
-    let partner = crate::wake::partner_for(name)
-        .map(|p| (p, crate::config::resource(app, p)))
-        .filter(|(_, path)| path.is_file());
-    let spotter = match (&partner, &verifier) {
-        // Все три складываются в одну сеть с двумя головами: признаки считаются один раз.
-        (Some((_, partner)), Some((_, verifier))) => pack_spotter(&weights, partner, verifier),
-        (_, Some((_, path))) => {
-            crate::wake::AcousticWakeSpotter::new(&weights).and_then(|spotter| spotter.with_verifier(path))
+    let mut personal = false;
+    if let (Ok(dir), Ok(base)) = (app.path().app_config_dir(), std::fs::read(&weights)) {
+        let found = crate::wake::personal_for(&dir, name, &base);
+        personal = found.is_some();
+        crate::voice_adapt::follow_weights(&dir.join("voice"), crate::voice_adapt::fnv1a(&base), personal);
+        if let Some((path, _)) = found {
+            weights = path;
         }
-        (Some((_, path)), None) => crate::wake::AcousticWakeSpotter::new(&weights).and_then(|spotter| {
-            let mut spotter = spotter.with_partner(path, 1.0)?;
-            spotter.set_combine(crate::wake::Combine::Logit);
-            Ok(spotter)
-        }),
-        (None, None) => crate::wake::AcousticWakeSpotter::new(&weights),
-    };
-    match spotter {
-        Ok(spotter) => {
-            let file = name.rsplit('/').next().unwrap_or(name);
-            let file = if personal.is_some() { format!("{file} (personal)") } else { file.to_string() };
-            let file = match &partner {
-                Some((p, _)) => format!("{file} + {}", p.rsplit('/').next().unwrap_or(p)),
-                None => file,
-            };
-            let model = match &verifier {
-                Some((verify, _)) => format!("{file} + {} (RKW2)", verify.rsplit('/').next().unwrap_or(verify)),
-                None => format!("{file} (RKW2)"),
-            };
+    }
+    match crate::wake::assemble(name, &weights, |name| crate::config::resource(app, name)) {
+        Ok((spotter, files)) => {
+            let model = if personal { format!("{files} (personal)") } else { files };
             ui_log(app, crate::msg!("log.spotter.ok", model = model));
             engine.set_wake_spotter(Some(Box::new(spotter)));
         }
         Err(e) => ui_log(app, crate::msg!("log.spotter.failed", error = format!("{e:#}"))),
     }
-}
-
-/// Первая сеть, её напарник и вторая ступень — одной сетью (`TcnModel::pack`).
-fn pack_spotter(
-    weights: &std::path::Path,
-    partner: &std::path::Path,
-    verifier: &std::path::Path,
-) -> anyhow::Result<crate::wake::AcousticWakeSpotter> {
-    use crate::kws::TcnModel;
-    let (main, partner, verifier) = (TcnModel::load(weights)?, TcnModel::load(partner)?, TcnModel::load(verifier)?);
-    let packed = TcnModel::pack(&[&main, &partner], &verifier)?;
-    let mut spotter = crate::wake::AcousticWakeSpotter::from_model(packed);
-    spotter.set_verify_threshold(crate::wake::ENSEMBLE_VERIFY_THRESHOLD);
-    Ok(spotter)
 }
 
 /// Запись для подстройки под голос: `None` — её нет, `Some(Some(слов))` — пора показать,
@@ -835,12 +793,7 @@ fn record_voice(shared: &SharedState, chunk: &[i16], progress: &mut std::time::I
 /// Общие веса детектора под включённые языки: имя ресурса и путь.
 pub fn spotter_weights(app: &AppHandle, cfg: &ReeverConfig) -> (&'static str, std::path::PathBuf) {
     let name = crate::wake::weights_for(&cfg.models.languages());
-    let weights = crate::config::resource(app, name);
-    if weights.is_file() {
-        (name, weights)
-    } else {
-        ("wake/river.bin", crate::config::resource(app, "wake/river.bin"))
-    }
+    crate::wake::available(name, |name| crate::config::resource(app, name))
 }
 
 fn spawn_model_loader(cfg: &ReeverConfig) -> Receiver<LoadedModels> {

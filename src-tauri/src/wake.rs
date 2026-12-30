@@ -18,14 +18,16 @@
 //! кандидата целиком вместе с тем, что вокруг. Работает только на кандидатах — в покое ни
 //! процессора, ни лишней памяти, кроме 1,6 с звука (100 КБ) и весов (~0,6 МБ).
 //!
-//! Все три сети могут быть одной (`TcnModel::pack`, `from_model`): у неё две головы — «ривер» и
-//! проверка. Вторая считается всё время, зато звук для неё не копится.
+//! Русско-английский детектор — одна сеть с двумя головами, «ривер» и проверка
+//! (river-ru-en-one.bin, RKW3): прежние три сети сложены в одну (`TcnModel::pack`) и дообучены
+//! вместе (tools/kws/finetune_packed.py). Проверка считается всё время, зато звук для неё не
+//! копится. Файла нет — работают прежние три (`available`).
 //!
 //! Детектор знает только «river»: свои wake-слова из настроек он не слышит (их по-прежнему
 //! находит большая модель, пока она загружена).
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::kws::{StreamingTcn, HOP_SAMPLES};
 use crate::speech::WakeSpotter;
@@ -36,10 +38,69 @@ use crate::speech::WakeSpotter;
 pub fn weights_for(languages: &[&str]) -> &'static str {
     const RU_EN: &[&str] = &["en", "ru", "uk", "bg"];
     if languages.iter().all(|language| RU_EN.contains(language)) {
-        "wake/river-ru-en.bin"
+        ONE_NET
     } else {
-        "wake/river.bin"
+        MULTILINGUAL
     }
+}
+
+/// Одна сеть с двумя головами для русского, украинского, болгарского и английского.
+pub const ONE_NET: &str = "wake/river-ru-en-one.bin";
+/// Первая из трёх сетей, что работали до неё: запасной вариант, когда `ONE_NET` нет.
+pub const RU_EN_FIRST: &str = "wake/river-ru-en.bin";
+pub const MULTILINGUAL: &str = "wake/river.bin";
+/// Все веса, для которых бывает личная подстройка.
+pub const ALL_WEIGHTS: [&str; 3] = [ONE_NET, RU_EN_FIRST, MULTILINGUAL];
+
+/// Веса, которые правда есть: `name`, для русско-английских без `ONE_NET` — прежние три сети,
+/// иначе многоязычные. `resource` — путь к ресурсу по имени.
+pub fn available(name: &'static str, resource: impl Fn(&str) -> PathBuf) -> (&'static str, PathBuf) {
+    let spare = (name == ONE_NET).then_some(RU_EN_FIRST);
+    [Some(name), spare]
+        .into_iter()
+        .flatten()
+        .map(|name| (name, resource(name)))
+        .find(|(_, path)| path.is_file())
+        .unwrap_or_else(|| (MULTILINGUAL, resource(MULTILINGUAL)))
+}
+
+/// Детектор, как он работает в программе: сеть `weights` (общие веса `name` или личные,
+/// сделанные из них) с порогами и помощниками этих весов. Второе — какие файлы взяты, для журнала.
+pub fn assemble(
+    name: &str,
+    weights: &Path,
+    resource: impl Fn(&str) -> PathBuf,
+) -> anyhow::Result<(AcousticWakeSpotter, String)> {
+    use crate::kws::TcnModel;
+    let file = |name: &str| name.rsplit('/').next().unwrap_or(name).to_string();
+    let model = TcnModel::load(weights)?;
+    if model.has_check() {
+        let mut spotter = AcousticWakeSpotter::from_model(model);
+        spotter.set_verify_threshold(ONE_NET_VERIFY_THRESHOLD);
+        return Ok((spotter, file(name)));
+    }
+    let helper = |helper: Option<&'static str>| {
+        helper.map(|name| (name, resource(name))).filter(|(_, path)| path.is_file())
+    };
+    let (partner, verifier) = (helper(partner_for(name)), helper(verifier_for(name)));
+    let spotter = match (&partner, &verifier) {
+        // Все три складываются в одну сеть с двумя головами: признаки считаются один раз.
+        (Some((_, partner)), Some((_, verifier))) => {
+            let packed = TcnModel::pack(&[&model, &TcnModel::load(partner)?], &TcnModel::load(verifier)?)?;
+            let mut spotter = AcousticWakeSpotter::from_model(packed);
+            spotter.set_verify_threshold(ENSEMBLE_VERIFY_THRESHOLD);
+            spotter
+        }
+        (None, Some((_, verifier))) => AcousticWakeSpotter::from_model(model).with_verifier(verifier)?,
+        (Some((_, partner)), None) => {
+            let mut spotter = AcousticWakeSpotter::from_model(model).with_partner(partner, 1.0)?;
+            spotter.set_combine(Combine::Logit);
+            spotter
+        }
+        (None, None) => AcousticWakeSpotter::from_model(model),
+    };
+    let names = [Some(file(name)), partner.map(|(p, _)| file(p)), verifier.map(|(v, _)| file(v))];
+    Ok((spotter, names.into_iter().flatten().collect::<Vec<_>>().join(" + ")))
 }
 
 /// Личная подстройка весов `weights` (voice_adapt.rs): `<папка настроек>/wake/<имя>.personal.bin`
@@ -60,22 +121,26 @@ pub fn personal_for(config_dir: &Path, weights: &str, base: &[u8]) -> Option<(st
     (fits && bin.is_file()).then_some((bin, meta))
 }
 
-/// Напарник весов `weights_for` в связке: вторая сеть слушает тот же звук, оценки сводятся
+/// Напарник весов `RU_EN_FIRST` в связке: вторая сеть слушает тот же звук, оценки сводятся
 /// средним логитов, а вторая ступень берёт порог `ENSEMBLE_VERIFY_THRESHOLD`. Русско-английским
 /// весам (ruen4) — многоязычные (ml7): обучены отдельно, ошибки у них разные. Замер 2026-11-04
 /// (docs/research/wake-detector.md): пользователь 81 → 82 из 91, второй диктор 10 → 12 из 15,
 /// ложных на шумах 11 → 10, на речи FLEURS 2 → 0.
 pub fn partner_for(weights: &str) -> Option<&'static str> {
-    (weights == "wake/river-ru-en.bin").then_some("wake/river.bin")
+    (weights == RU_EN_FIRST).then_some(MULTILINGUAL)
 }
 
 /// Порог второй ступени в связке: сводная оценка первой уже строже, вторая только отсеивает явно
 /// чужое.
 pub const ENSEMBLE_VERIFY_THRESHOLD: f32 = 0.03;
 
-/// Вторая ступень к весам `weights_for` (пока есть только у русско-английских).
+/// Порог второй головы `ONE_NET` (замер 2026-12-30, docs/research/wake-detector.md): слов почти
+/// не теряет, а ложных на разговоре меньше. Тихим словам — `QUIET_VERIFY_THRESHOLD`.
+pub const ONE_NET_VERIFY_THRESHOLD: f32 = 0.38;
+
+/// Вторая ступень к весам `RU_EN_FIRST`.
 pub fn verifier_for(weights: &str) -> Option<&'static str> {
-    (weights == "wake/river-ru-en.bin").then_some("wake/verify-ru-en.bin")
+    (weights == RU_EN_FIRST).then_some("wake/verify-ru-en.bin")
 }
 
 /// Порог оценки сети. 0,9 — компромисс (docs/research/wake-detector.md): ~98 % «river» у
@@ -98,8 +163,8 @@ pub const VERIFY_THRESHOLD: f32 = 0.1;
 /// Сколько звука до кандидата слышит вторая ступень, сэмплов (1,6 с).
 const VERIFY_CONTEXT: usize = 25_600;
 /// Её оценки за последние 200 мс до кандидата; не уверена — ждать ещё до 150 мс.
-const VERIFY_LOOKBACK: usize = 20;
-const VERIFY_WAIT_FRAMES: usize = 15;
+pub(crate) const VERIFY_LOOKBACK: usize = 20;
+pub(crate) const VERIFY_WAIT_FRAMES: usize = 15;
 /// Тихий кандидат (слово тише этого, дБ) проходит вторую ступень только с этой оценкой:
 /// пользователь говорит в микрофон на −24…−30 дБ, ложные «из ничего» — на −44…−48 дБ.
 const QUIET_WORD_DB: f32 = -38.0;
@@ -512,7 +577,44 @@ impl AcousticWakeSpotter {
 
 #[cfg(test)]
 mod tests {
-    use super::Combine;
+    use super::*;
+
+    fn resource(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join(name)
+    }
+
+    #[test]
+    fn russian_and_english_use_one_network_and_fall_back_to_the_three() {
+        let name = weights_for(&["en", "ru"]);
+        assert_eq!(name, ONE_NET);
+        assert_eq!(weights_for(&["en", "de"]), MULTILINGUAL);
+        let (found, path) = available(name, resource);
+        assert_eq!(found, ONE_NET);
+        let (spotter, files) = assemble(found, &path, resource).unwrap();
+        assert_eq!(files, "river-ru-en-one.bin");
+        assert_eq!(spotter.verify_threshold, ONE_NET_VERIFY_THRESHOLD);
+
+        let missing = PathBuf::from("no such file");
+        let without = |name: &str| if name == ONE_NET { missing.clone() } else { resource(name) };
+        let (found, path) = available(name, without);
+        assert_eq!(found, RU_EN_FIRST);
+        let (spotter, files) = assemble(found, &path, without).unwrap();
+        assert_eq!(files, "river-ru-en.bin + river.bin + verify-ru-en.bin");
+        assert_eq!(spotter.verify_threshold, ENSEMBLE_VERIFY_THRESHOLD);
+
+        let last = |name: &str| if name == MULTILINGUAL { resource(name) } else { missing.clone() };
+        assert_eq!(available(name, last).0, MULTILINGUAL);
+        assert_eq!(assemble(MULTILINGUAL, &resource(MULTILINGUAL), resource).unwrap().1, "river.bin");
+    }
+
+    /// Банк чужой речи собран под веса рядом: иначе подстройка под голос не запустится.
+    #[test]
+    fn every_shipped_network_has_its_bank() {
+        for name in ALL_WEIGHTS {
+            let bytes = std::fs::read(resource(name)).unwrap();
+            crate::voice_adapt::Bank::load(&resource(name).with_extension("bank"), &bytes).unwrap();
+        }
+    }
 
     #[test]
     fn combine_scores() {

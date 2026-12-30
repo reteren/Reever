@@ -423,7 +423,7 @@ pub fn voice_adapt_status(app: AppHandle, config: State<'_, LiveConfig>) -> Opti
 /// начинается заново.
 pub fn reset_voice_adapt(app: AppHandle, state: State<'_, Arc<SharedState>>) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    for name in ["wake/river.bin", "wake/river-ru-en.bin"] {
+    for name in crate::wake::ALL_WEIGHTS {
         let (bin, meta) = crate::wake::personal_paths(&dir, name);
         let _ = std::fs::remove_file(bin);
         let _ = std::fs::remove_file(meta);
