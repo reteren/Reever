@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -36,15 +37,31 @@ def scan() -> None:
     fs = HfFileSystem()
     files = sorted(p for p in fs.ls(REPO, detail=False) if p.endswith(".parquet"))
     OUT.mkdir(parents=True, exist_ok=True)
-    found = []
+    # Каждая часть — своей строкой: после обрыва просмотр продолжается с места.
+    log = OUT / "scan.jsonl"
+    seen = {}
+    for line in log.read_text(encoding="utf-8").splitlines() if log.is_file() else []:
+        part = json.loads(line)
+        seen[part["file"]] = part["found"]
+    total = sum(map(len, seen.values()))
     for path in files:
+        if path in seen:
+            continue
+        found = []
         pf = pq.ParquetFile(fs.open(path))
         for group in range(pf.num_row_groups):
             table = pf.read_row_group(group, columns=["transcript", "speaker_id", "accent"])
             for row, (text, speaker, accent) in enumerate(zip(*(table.column(c).to_pylist() for c in ("transcript", "speaker_id", "accent")))):
                 if text and WORD.search(text):
                     found.append({"file": path, "group": group, "row": row, "text": text, "speaker": speaker, "accent": accent})
-        print(f"{path.rsplit('/', 1)[-1]}: найдено всего {len(found)}", flush=True)
+        seen[path] = found
+        total += len(found)
+        with log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"file": path, "found": found}, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        print(f"{path.rsplit('/', 1)[-1]}: найдено всего {total}", flush=True)
+    found = [item for path in files for item in seen[path]]
     with (OUT / "river.jsonl").open("w", encoding="utf-8") as f:
         for item in found:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
