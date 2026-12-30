@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -50,6 +51,22 @@ def find_makensis() -> Path:
     sys.exit("makensis not found: install NSIS 3 (https://nsis.sourceforge.io) or add it to PATH")
 
 
+def cargo_build() -> None:
+    """Без замены путей rustc вшивает в exe `C:\\Users\\<имя>\\.cargo\\…` — имя учётной записи сборщика."""
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
+    flags = json.dumps([f"--remap-path-prefix={home}=cargo", f"--remap-path-prefix={ROOT}=reever"])
+    subprocess.run(["cargo", "build", "--release", "--config", f"build.rustflags={flags}"], cwd=SRC, check=True)
+
+
+def check_private(exe: Path) -> None:
+    """Папка пользователя не должна попасть в то, что выкладывается."""
+    data = exe.read_bytes().lower()
+    home = str(Path.home())
+    for text in (home, home.replace("\\", "/")):
+        if text.encode().lower() in data or text.encode("utf-16-le").lower() in data:
+            sys.exit(f"{exe} contains {Path.home()}: build it without --no-cargo")
+
+
 def bundled_files(exe: Path) -> list[Path]:
     """Файлы, которые кладёт установщик: exe и строки File ... "${SRC}\\..." из скрипта."""
     files = [exe]
@@ -67,7 +84,7 @@ def main() -> None:
     ver = version()
     exe = SRC / "target" / "release" / "reever.exe"
     if not args.no_cargo:
-        subprocess.run(["cargo", "build", "--release"], cwd=SRC, check=True)
+        cargo_build()
     if not exe.is_file():
         sys.exit(f"{exe} not found: build it first (cargo build --release)")
 
@@ -85,6 +102,7 @@ def main() -> None:
         print(stage / exe.name)
         return
 
+    check_private(exe)
     size_kb = sum(f.stat().st_size for f in files) // 1024
 
     out_dir = SRC / "target" / "release" / "bundle" / "nsis"
