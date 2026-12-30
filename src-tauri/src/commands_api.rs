@@ -474,18 +474,8 @@ pub fn save_settings(
         .and_then(|text| serde_json::from_str(&text).ok())
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
-    let mut merged = current.clone();
-    if let (Some(into), Some(from)) = (merged.as_object_mut(), settings.as_object()) {
-        for (key, value) in from {
-            into.insert(key.clone(), value.clone());
-        }
-        // Ключи, которые Reever больше не читает, при первом же сохранении уходят из файла.
-        for key in crate::config::LEGACY_SETTINGS {
-            into.remove(*key);
-        }
-    } else {
-        return Err("settings must be an object".into());
-    }
+    let changed = settings.as_object().ok_or("settings must be an object")?;
+    let merged = crate::config::merge_settings(&current, changed);
     if merged == current {
         return Ok(());
     }

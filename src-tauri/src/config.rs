@@ -255,6 +255,26 @@ pub const LEGACY_SETTINGS: &[&str] = &[
     "_comment_wake",
 ];
 
+/// Изменённые ключи поверх settings.json. Ключи, которые Reever больше не читает, при первом
+/// же сохранении уходят из файла. Выбор на ползунке выгрузки получает отметку: без неё
+/// `parse_settings` примет его за старое значение и вернёт «никогда».
+pub fn merge_settings(
+    current: &serde_json::Value,
+    changed: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut merged = current.as_object().cloned().unwrap_or_default();
+    for (key, value) in changed {
+        merged.insert(key.clone(), value.clone());
+    }
+    if changed.contains_key("models_unload_after_s") {
+        merged.insert("models_unload_migrated".into(), true.into());
+    }
+    for key in LEGACY_SETTINGS {
+        merged.remove(*key);
+    }
+    merged.into()
+}
+
 /// Наибольшая задержка выгрузки; всё, что больше, — «не выгружать».
 pub const MODELS_UNLOAD_MAX_S: u32 = 120;
 
@@ -879,7 +899,24 @@ pub(crate) fn resource(app: &AppHandle, rel: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_settings;
+    use super::{merge_settings, parse_settings};
+
+    #[test]
+    fn unload_slider_choice_survives_saving() {
+        let never = super::MODELS_UNLOAD_MAX_S + 1;
+        let old = serde_json::json!({"models_unload_after_s": 15, "wake_words": ["x"]});
+        assert_eq!(parse_settings(&old.to_string()).models_unload_after_s, never);
+        // То же число, что уже лежит в файле: выбор всё равно должен сохраниться.
+        let choice = serde_json::json!({"models_unload_after_s": 15});
+        let saved = merge_settings(&old, choice.as_object().unwrap());
+        assert_ne!(saved, old);
+        assert!(saved.get("wake_words").is_none());
+        assert_eq!(parse_settings(&saved.to_string()).models_unload_after_s, 15);
+        // Другая настройка ползунок не трогает: старое значение — по-прежнему «никогда».
+        let other = serde_json::json!({"private_log": true});
+        let saved = merge_settings(&old, other.as_object().unwrap());
+        assert_eq!(parse_settings(&saved.to_string()).models_unload_after_s, never);
+    }
 
     #[test]
     fn old_unload_slider_was_overridden_by_keep_loaded() {
