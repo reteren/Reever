@@ -771,20 +771,19 @@ where
     let partner = crate::wake::partner_for(name)
         .map(|p| (p, crate::config::resource(app, p)))
         .filter(|(_, path)| path.is_file());
-    let spotter = crate::wake::AcousticWakeSpotter::new(&weights)
-        .and_then(|spotter| match &verifier {
-            Some((_, path)) => spotter.with_verifier(path),
-            None => Ok(spotter),
-        })
-        .and_then(|spotter| match &partner {
-            Some((_, path)) => {
-                let mut spotter = spotter.with_partner(path, 1.0)?;
-                spotter.set_combine(crate::wake::Combine::Logit);
-                spotter.set_verify_threshold(crate::wake::ENSEMBLE_VERIFY_THRESHOLD);
-                Ok(spotter)
-            }
-            None => Ok(spotter),
-        });
+    let spotter = match (&partner, &verifier) {
+        // Все три складываются в одну сеть с двумя головами: признаки считаются один раз.
+        (Some((_, partner)), Some((_, verifier))) => pack_spotter(&weights, partner, verifier),
+        (_, Some((_, path))) => {
+            crate::wake::AcousticWakeSpotter::new(&weights).and_then(|spotter| spotter.with_verifier(path))
+        }
+        (Some((_, path)), None) => crate::wake::AcousticWakeSpotter::new(&weights).and_then(|spotter| {
+            let mut spotter = spotter.with_partner(path, 1.0)?;
+            spotter.set_combine(crate::wake::Combine::Logit);
+            Ok(spotter)
+        }),
+        (None, None) => crate::wake::AcousticWakeSpotter::new(&weights),
+    };
     match spotter {
         Ok(spotter) => {
             let file = name.rsplit('/').next().unwrap_or(name);
@@ -802,6 +801,20 @@ where
         }
         Err(e) => ui_log(app, crate::msg!("log.spotter.failed", error = format!("{e:#}"))),
     }
+}
+
+/// Первая сеть, её напарник и вторая ступень — одной сетью (`TcnModel::pack`).
+fn pack_spotter(
+    weights: &std::path::Path,
+    partner: &std::path::Path,
+    verifier: &std::path::Path,
+) -> anyhow::Result<crate::wake::AcousticWakeSpotter> {
+    use crate::kws::TcnModel;
+    let (main, partner, verifier) = (TcnModel::load(weights)?, TcnModel::load(partner)?, TcnModel::load(verifier)?);
+    let packed = TcnModel::pack(&[&main, &partner], &verifier)?;
+    let mut spotter = crate::wake::AcousticWakeSpotter::from_model(packed);
+    spotter.set_verify_threshold(crate::wake::ENSEMBLE_VERIFY_THRESHOLD);
+    Ok(spotter)
 }
 
 /// Запись для подстройки под голос: `None` — её нет, `Some(Some(слов))` — пора показать,

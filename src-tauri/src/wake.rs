@@ -18,6 +18,9 @@
 //! кандидата целиком вместе с тем, что вокруг. Работает только на кандидатах — в покое ни
 //! процессора, ни лишней памяти, кроме 1,6 с звука (100 КБ) и весов (~0,6 МБ).
 //!
+//! Все три сети могут быть одной (`TcnModel::pack`, `from_model`): у неё две головы — «ривер» и
+//! проверка. Вторая считается всё время, зато звук для неё не копится.
+//!
 //! Детектор знает только «river»: свои wake-слова из настроек он не слышит (их по-прежнему
 //! находит большая модель, пока она загружена).
 
@@ -125,6 +128,9 @@ pub struct AcousticWakeSpotter {
     hint: bool,
     verifier: Option<StreamingTcn>,
     verify_threshold: f32,
+    /// Вторая голова одной сети: оценки новых кадров и последние `VERIFY_LOOKBACK` из них.
+    checks: Vec<f32>,
+    recent_checks: VecDeque<f32>,
     /// Последние `VERIFY_CONTEXT` сэмплов — для второй ступени (только если она есть).
     history: VecDeque<f32>,
     /// Вторая ступень решает: кадров на ожидание, порог и описание кандидата до решения.
@@ -220,9 +226,14 @@ impl AcousticWakeSpotter {
     }
     /// `weights` — файл RKW2 (resources/wake/river.bin).
     pub fn new(weights: &Path) -> anyhow::Result<Self> {
-        Ok(Self {
+        Ok(Self::from_model(crate::kws::TcnModel::load(weights)?))
+    }
+
+    /// Детектор из готовой сети; у сети с двумя головами вторая — уже вторая ступень.
+    pub fn from_model(model: crate::kws::TcnModel) -> Self {
+        Self {
             // Срабатывания решает сам: StreamingTcn только считает оценки.
-            kws: StreamingTcn::from_path(weights, 0.99)?,
+            kws: StreamingTcn::new(model, 0.99),
             buffer: Vec::new(),
             scores: Vec::new(),
             pending: Vec::with_capacity(HOP_SAMPLES),
@@ -235,6 +246,8 @@ impl AcousticWakeSpotter {
             hint: false,
             verifier: None,
             verify_threshold: VERIFY_THRESHOLD,
+            checks: Vec::new(),
+            recent_checks: VecDeque::with_capacity(VERIFY_LOOKBACK),
             history: VecDeque::new(),
             verifying: None,
             pause_gate: true,
@@ -242,7 +255,7 @@ impl AcousticWakeSpotter {
             shares: Vec::new(),
             combine: Combine::Mean,
             partner_scores: Vec::new(),
-        })
+        }
     }
 
     /// Вторая ступень — веса RKW2 (resources/wake/verify-*.bin).
@@ -370,6 +383,7 @@ impl WakeSpotter for AcousticWakeSpotter {
             partner.reset();
         }
         self.history.clear();
+        self.recent_checks.clear();
         self.verifying = None;
         self.run = 0;
         self.peak = 0.0;
@@ -391,13 +405,17 @@ impl WakeSpotter for AcousticWakeSpotter {
 impl AcousticWakeSpotter {
     /// Кандидат прошёл фильтры: без второй ступени принят, с ней — её слово.
     fn second_opinion(&mut self) -> bool {
-        let Some(verifier) = self.verifier.as_mut() else {
+        let scores: Vec<f32> = if let Some(verifier) = self.verifier.as_mut() {
+            verifier.reset();
+            let context: Vec<f32> = self.history.iter().copied().collect();
+            let mut scores = Vec::new();
+            verifier.feed_scores(&context, &mut scores);
+            scores
+        } else if self.kws.has_check() {
+            self.recent_checks.iter().copied().collect()
+        } else {
             return true;
         };
-        verifier.reset();
-        let context: Vec<f32> = self.history.iter().copied().collect();
-        let mut scores = Vec::new();
-        verifier.feed_scores(&context, &mut scores);
         let recent = scores.len().saturating_sub(VERIFY_LOOKBACK);
         let note = self.note.take().unwrap_or_default();
         let (word, _) = self.loudness();
@@ -430,7 +448,18 @@ impl AcousticWakeSpotter {
             }
         }
         self.scores.clear();
-        self.kws.feed_scores(&self.buffer, &mut self.scores);
+        self.checks.clear();
+        self.kws.feed_both(&self.buffer, &mut self.scores, &mut self.checks);
+        if self.verifier.is_none() && !self.checks.is_empty() {
+            let checks = std::mem::take(&mut self.checks);
+            if self.verifying.is_some() {
+                spotted |= self.verify_scores(&checks) == Some(true);
+            }
+            self.recent_checks.extend(&checks);
+            let old = self.recent_checks.len().saturating_sub(VERIFY_LOOKBACK);
+            self.recent_checks.drain(..old);
+            self.checks = checks;
+        }
         if !self.partners.is_empty() {
             // Все сети с одним входом и шагом: кадров у каждой столько же.
             let n = self.partners.len() + 1;

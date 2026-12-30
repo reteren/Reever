@@ -386,6 +386,9 @@ impl StreamingKws {
 // ── RKW2: причинная DS-TCN многоязычного детектора (tools/kws/train_multilang.py) ──
 
 const TCN_MAGIC: &[u8; 4] = b"RKW2";
+/// RKW3 — та же сеть с группами каналов и второй головой (`TcnModel::pack`): после дилатаций
+/// идут число групп, их размеры и число голов (1 или 2).
+const TCN_GROUPS_MAGIC: &[u8; 4] = b"RKW3";
 /// Повторное срабатывание — после стольких кадров ниже 0,6 порога (как `events` в обучении).
 const TCN_RELEASE_FRAMES: usize = 30;
 
@@ -404,11 +407,15 @@ struct TcnBlock {
 pub struct TcnModel {
     channels: usize,
     kernel: usize,
+    /// Каналы, которые pointwise-свёртки смешивают только между собой; у RKW2 группа одна.
+    groups: Vec<usize>,
     pre_weight: Vec<f32>,
     pre_bias: Vec<f32>,
     blocks: Vec<TcnBlock>,
     head_weight: Vec<f32>,
     head_bias: f32,
+    /// Вторая голова — проверка кандидата первой (wake.rs, вторая ступень).
+    check: Option<(Vec<f32>, f32)>,
 }
 
 impl TcnModel {
@@ -419,8 +426,9 @@ impl TcnModel {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-        if bytes.get(..4) != Some(TCN_MAGIC.as_slice()) {
-            bail!("not an RKW2 model");
+        let grouped = bytes.get(..4) == Some(TCN_GROUPS_MAGIC.as_slice());
+        if !grouped && bytes.get(..4) != Some(TCN_MAGIC.as_slice()) {
+            bail!("not an RKW2 or RKW3 model");
         }
         let mut offset = 4;
         let mut word = || -> anyhow::Result<usize> {
@@ -443,12 +451,26 @@ impl TcnModel {
         if dilations.iter().any(|d| !(1..=64).contains(d)) {
             bail!("unsupported RKW2 dilation");
         }
+        let (groups, heads) = if grouped {
+            let count = word()?;
+            if !(1..=channels).contains(&count) {
+                bail!("unsupported RKW3 group count {count}");
+            }
+            let groups = (0..count).map(|_| word()).collect::<anyhow::Result<Vec<_>>>()?;
+            (groups, word()?)
+        } else {
+            (vec![channels], 1)
+        };
+        let fits = groups.iter().try_fold(0usize, |sum, &size| sum.checked_add(size)) == Some(channels);
+        if !fits || groups.contains(&0) || !(1..=2).contains(&heads) {
+            bail!("unsupported RKW3 shape: groups {groups:?}, heads {heads}");
+        }
+        let point = groups.iter().map(|size| size * size).sum::<usize>();
         let floats = &bytes[offset..];
         let expected = channels * MEL_BINS
             + channels
-            + count * (channels * kernel + channels + channels * channels + channels)
-            + channels
-            + 1;
+            + count * (channels * kernel + channels + point + channels)
+            + heads * (channels + 1);
         if floats.len() != expected * 4 {
             bail!("RKW2 weight size {} (expected {})", floats.len(), expected * 4);
         }
@@ -473,13 +495,85 @@ impl TcnModel {
                 dilation,
                 depth_weight: take(channels * kernel),
                 depth_bias: take(channels),
-                point_weight: take(channels * channels),
+                point_weight: take(point),
                 point_bias: take(channels),
             })
             .collect();
         let head_weight = take(channels);
         let head_bias = take(1)[0];
-        Ok(Self { channels, kernel, pre_weight, pre_bias, blocks, head_weight, head_bias })
+        let check = (heads == 2).then(|| (take(channels), take(1)[0]));
+        Ok(Self { channels, kernel, groups, pre_weight, pre_bias, blocks, head_weight, head_bias, check })
+    }
+
+    /// Несколько сетей в одной, без обучения: каналы лежат рядом и между сетями не смешиваются.
+    /// Первая голова — среднее логитов `parts` (как `Combine::Logit` с равными долями), вторая —
+    /// голова `check`. Блоки берутся по `check`: блок, которого у сети нет, с нулевыми весами
+    /// ничего не меняет (остаточная связь), поэтому дилатации каждой сети должны встречаться
+    /// среди дилатаций `check` в том же порядке.
+    pub fn pack(parts: &[&TcnModel], check: &TcnModel) -> anyhow::Result<Self> {
+        let kernel = check.kernel;
+        if parts.is_empty() || parts.iter().any(|part| part.kernel != kernel) {
+            bail!("the networks to pack need the same kernel");
+        }
+        let all: Vec<&TcnModel> = parts.iter().copied().chain([check]).collect();
+        let share = 1.0 / parts.len() as f32;
+        let channels = all.iter().map(|net| net.channels).sum();
+        let mut next = vec![0usize; all.len()];
+        let mut blocks = Vec::with_capacity(check.blocks.len());
+        for dilation in check.blocks.iter().map(|block| block.dilation) {
+            let mut joined = TcnBlock {
+                dilation,
+                depth_weight: Vec::new(),
+                depth_bias: Vec::new(),
+                point_weight: Vec::new(),
+                point_bias: Vec::new(),
+            };
+            for (net, next) in all.iter().zip(&mut next) {
+                match net.blocks.get(*next).filter(|block| block.dilation == dilation) {
+                    Some(block) => {
+                        joined.depth_weight.extend(&block.depth_weight);
+                        joined.depth_bias.extend(&block.depth_bias);
+                        joined.point_weight.extend(&block.point_weight);
+                        joined.point_bias.extend(&block.point_bias);
+                        *next += 1;
+                    }
+                    None => {
+                        let point = net.groups.iter().map(|size| size * size).sum::<usize>();
+                        joined.depth_weight.resize(joined.depth_weight.len() + net.channels * kernel, 0.0);
+                        joined.depth_bias.resize(joined.depth_bias.len() + net.channels, 0.0);
+                        joined.point_weight.resize(joined.point_weight.len() + point, 0.0);
+                        joined.point_bias.resize(joined.point_bias.len() + net.channels, 0.0);
+                    }
+                }
+            }
+            blocks.push(joined);
+        }
+        if all.iter().zip(&next).any(|(net, &used)| used != net.blocks.len()) {
+            bail!("the dilations of the networks do not line up");
+        }
+        let mut head_weight = Vec::with_capacity(channels);
+        for part in parts {
+            head_weight.extend(part.head_weight.iter().map(|w| w * share));
+        }
+        let mut check_weight = vec![0.0; head_weight.len()];
+        head_weight.resize(channels, 0.0);
+        check_weight.extend(&check.head_weight);
+        Ok(Self {
+            channels,
+            kernel,
+            groups: all.iter().flat_map(|net| net.groups.iter().copied()).collect(),
+            pre_weight: all.iter().flat_map(|net| net.pre_weight.iter().copied()).collect(),
+            pre_bias: all.iter().flat_map(|net| net.pre_bias.iter().copied()).collect(),
+            blocks,
+            head_weight,
+            head_bias: parts.iter().map(|part| part.head_bias * share).sum(),
+            check: Some((check_weight, check.head_bias)),
+        })
+    }
+
+    /// Есть ли вторая голова — проверка кандидата.
+    pub fn has_check(&self) -> bool {
+        self.check.is_some()
     }
 
     /// Кадров прошлого, которые видит сеть.
@@ -512,23 +606,46 @@ impl TcnModel {
         out
     }
 
-    /// RKW2 — тот же формат, что пишет tools/kws/train_multilang.py (`export`).
+    /// RKW2 — тот же формат, что пишет tools/kws/train_multilang.py (`export`); с группами или
+    /// второй головой — RKW3.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = TCN_MAGIC.to_vec();
+        let grouped = self.groups.len() > 1 || self.check.is_some();
+        let mut out = if grouped { TCN_GROUPS_MAGIC } else { TCN_MAGIC }.to_vec();
         let header = [MEL_BINS, self.channels, self.kernel, self.blocks.len()];
         let dilations = self.blocks.iter().map(|block| block.dilation);
         for word in header.into_iter().chain(dilations) {
             out.extend_from_slice(&(word as u32).to_le_bytes());
         }
+        if grouped {
+            let heads = 1 + usize::from(self.check.is_some());
+            for word in [self.groups.len()].into_iter().chain(self.groups.iter().copied()).chain([heads]) {
+                out.extend_from_slice(&(word as u32).to_le_bytes());
+            }
+        }
         let blocks = self.blocks.iter().flat_map(|block| {
             [&block.depth_weight, &block.depth_bias, &block.point_weight, &block.point_bias]
         });
         let tensors = [&self.pre_weight, &self.pre_bias].into_iter().chain(blocks).chain([&self.head_weight]);
-        for value in tensors.flatten().chain([&self.head_bias]) {
+        let check = self.check.iter().flat_map(|(weight, bias)| weight.iter().chain([bias]));
+        for value in tensors.flatten().chain([&self.head_bias]).chain(check) {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out
     }
+}
+
+/// Скалярное произведение восемью независимыми суммами: одну сумму подряд компилятор не
+/// векторизует (порядок сложения f32 менять нельзя), а на неё уходит почти всё время сети.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a_chunks, b_chunks) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a_chunks.remainder().iter().zip(b_chunks.remainder()).map(|(x, y)| x * y).sum();
+    let mut lanes = [0.0f32; 8];
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
+    }
+    lanes.iter().sum::<f32>() + tail
 }
 
 /// Состояние сети в потоке: на каждый блок — кольцо его входов за (ядро − 1)·дилатация кадров.
@@ -556,11 +673,15 @@ impl TcnState {
         }
     }
 
-    /// Оценка 0..1 для нового кадра.
-    fn step(&mut self, model: &TcnModel, mel: &[f32; MEL_BINS]) -> f32 {
+    /// Оценки 0..1 для нового кадра: первой головы и второй, если она есть.
+    fn step(&mut self, model: &TcnModel, mel: &[f32; MEL_BINS]) -> (f32, Option<f32>) {
         self.forward(model, mel);
-        let logit = model.head_bias + model.head_weight.iter().zip(&self.x).map(|(w, v)| w * v).sum::<f32>();
-        1.0 / (1.0 + (-logit.clamp(-80.0, 80.0)).exp())
+        let score = |weight: &[f32], bias: f32| {
+            let logit = bias + dot(weight, &self.x);
+            1.0 / (1.0 + (-logit.clamp(-80.0, 80.0)).exp())
+        };
+        let check = model.check.as_ref().map(|(weight, bias)| score(weight, *bias));
+        (score(&model.head_weight, model.head_bias), check)
     }
 
     /// Новый кадр через все блоки; признаки перед головой.
@@ -568,7 +689,7 @@ impl TcnState {
         let c = model.channels;
         for out in 0..c {
             let row = &model.pre_weight[out * MEL_BINS..(out + 1) * MEL_BINS];
-            let value = model.pre_bias[out] + row.iter().zip(mel).map(|(w, v)| w * v).sum::<f32>();
+            let value = model.pre_bias[out] + dot(row, mel);
             self.x[out] = value.max(0.0);
         }
         for (index, block) in model.blocks.iter().enumerate() {
@@ -586,10 +707,16 @@ impl TcnState {
                 }
                 self.y[channel] = value.max(0.0);
             }
-            for out in 0..c {
-                let row = &block.point_weight[out * c..(out + 1) * c];
-                let value = block.point_bias[out] + row.iter().zip(&self.y).map(|(w, v)| w * v).sum::<f32>();
-                self.x[out] = (self.x[out] + value).max(0.0);
+            let (mut first, mut rows) = (0, block.point_weight.as_slice());
+            for &size in &model.groups {
+                let group = first..first + size;
+                for out in group.clone() {
+                    let (row, rest) = rows.split_at(size);
+                    rows = rest;
+                    let value = block.point_bias[out] + dot(row, &self.y[group.clone()]);
+                    self.x[out] = (self.x[out] + value).max(0.0);
+                }
+                first += size;
             }
         }
         self.cursor = self.cursor.wrapping_add(1);
@@ -630,12 +757,22 @@ impl StreamingTcn {
 
     /// `Some(score)` — услышано wake-слово.
     pub fn feed(&mut self, samples: &[f32]) -> Option<f32> {
-        self.process(samples, None)
+        self.process(samples, None, None)
     }
 
     /// Для замеров: оценка каждого нового кадра.
     pub fn feed_scores(&mut self, samples: &[f32], scores: &mut Vec<f32>) -> Option<f32> {
-        self.process(samples, Some(scores))
+        self.process(samples, Some(scores), None)
+    }
+
+    /// Оценки обеих голов на каждый новый кадр (`checks` пуст, если второй головы нет).
+    pub fn feed_both(&mut self, samples: &[f32], scores: &mut Vec<f32>, checks: &mut Vec<f32>) {
+        self.process(samples, Some(scores), Some(checks));
+    }
+
+    /// Есть ли у сети вторая голова.
+    pub fn has_check(&self) -> bool {
+        self.model.has_check()
     }
 
     /// Забыть прошлое (новая запись в замерах).
@@ -647,7 +784,12 @@ impl StreamingTcn {
         self.quiet = 0;
     }
 
-    fn process(&mut self, samples: &[f32], mut scores: Option<&mut Vec<f32>>) -> Option<f32> {
+    fn process(
+        &mut self,
+        samples: &[f32],
+        mut scores: Option<&mut Vec<f32>>,
+        mut checks: Option<&mut Vec<f32>>,
+    ) -> Option<f32> {
         let mut event = None;
         for &sample in samples {
             self.samples.push_back(sample.clamp(-1.0, 1.0));
@@ -660,7 +802,10 @@ impl StreamingTcn {
             for _ in 0..HOP_SAMPLES {
                 self.samples.pop_front();
             }
-            let score = self.state.step(&self.model, &mel);
+            let (score, check) = self.state.step(&self.model, &mel);
+            if let (Some(checks), Some(check)) = (checks.as_deref_mut(), check) {
+                checks.push(check);
+            }
             if let Some(scores) = scores.as_deref_mut() {
                 scores.push(score);
             }
@@ -703,6 +848,45 @@ mod tests {
         for (frame, score) in features.iter().zip(&scores) {
             let logit = bias + weight.iter().zip(frame).map(|(w, v)| w * v).sum::<f32>();
             assert!((1.0 / (1.0 + (-logit).exp()) - score).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn packed_network_scores_like_the_separate_ones() {
+        let load = |name: &str| {
+            TcnModel::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/wake").join(name)).unwrap()
+        };
+        let (main, partner, check) = (load("river-ru-en.bin"), load("river.bin"), load("verify-ru-en.bin"));
+        let packed = TcnModel::pack(&[&main, &partner], &check).unwrap();
+        // Через файл: формат RKW3 хранит всё.
+        let bytes = packed.to_bytes();
+        let packed = TcnModel::from_bytes(&bytes).unwrap();
+        assert_eq!(packed.to_bytes(), bytes);
+        assert!(TcnModel::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+
+        let mut seed = 7u32;
+        let audio: Vec<f32> = (0..32_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as f32 / 65_536.0 - 0.5;
+                let t = i as f32 / 16_000.0;
+                (t * 900.0 + (t * 6.0).sin() * 40.0).sin() * 0.3 * (t * 3.0).sin().abs() + noise * 0.02
+            })
+            .collect();
+        let run = |model: TcnModel| {
+            let (mut scores, mut checks) = (Vec::new(), Vec::new());
+            StreamingTcn::new(model, 0.9).feed_both(&audio, &mut scores, &mut checks);
+            (scores, checks)
+        };
+        let logit = |p: f32| (p.clamp(1e-6, 1.0 - 1e-6) / (1.0 - p.clamp(1e-6, 1.0 - 1e-6))).ln();
+        let ((a, none), (b, _), (c, _)) = (run(main), run(partner), run(check));
+        let (scores, checks) = run(packed);
+        assert!(none.is_empty());
+        assert_eq!((scores.len(), checks.len()), (a.len(), c.len()));
+        for i in 0..scores.len() {
+            let mean = 1.0 / (1.0 + (-(logit(a[i]) + logit(b[i])) / 2.0).exp());
+            assert!((scores[i] - mean).abs() < 1e-3, "frame {i}: {} vs {mean}", scores[i]);
+            assert!((checks[i] - c[i]).abs() < 1e-5, "frame {i}: {} vs {}", checks[i], c[i]);
         }
     }
 
